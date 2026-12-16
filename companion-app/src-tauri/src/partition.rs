@@ -1,4 +1,6 @@
 use crate::bootnext::inspect_firmware_readiness;
+#[cfg(target_os = "windows")]
+use crate::cmd_exec::run_hidden_powershell;
 use crate::efi::is_dry_run;
 use serde::Serialize;
 
@@ -310,12 +312,9 @@ if ($vol) {
   "$($disk.FriendlyName)|$([math]::Round($disk.Size / 1GB, 1))|C:|$([math]::Round($vol.Size / 1GB, 1))|$([math]::Round($sup.SizeMin / 1GB, 1))|$($phys.HealthStatus)|$ac"
 }
 "#;
-        if let Ok(out) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", script])
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
+        if let Ok(out) = run_hidden_powershell(script, 2500) {
+            if out.success {
+                let text = out.stdout;
                 let parts: Vec<&str> = text.trim().split('|').collect();
                 if parts.len() == 7 {
                     let disk_name = if parts[0].is_empty() {

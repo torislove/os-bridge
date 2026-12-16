@@ -16,6 +16,10 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import {
+  ControlCenterDrawer,
+  type ControlCenterTab,
+} from "./components/ControlCenterDrawer";
 import { ExplainerModal } from "./components/ExplainerModal";
 import { OsIcon3D } from "./components/OsIcon3D";
 import { OsInstallerModal } from "./components/OsInstallerModal";
@@ -31,6 +35,7 @@ import {
   deactivateOsBridge,
   dismissNotice,
   getBluetoothReport,
+  getConnectivityState,
   getLinuxAttachCommand,
   getOsManagerState,
   getSwitcherOverview,
@@ -58,6 +63,7 @@ import {
 import type {
   BluetoothSyncReport,
   BridgeConfig,
+  LiveConnectivityState,
   OsEntry,
   OsManagerState,
   SwitcherOverview,
@@ -86,12 +92,15 @@ function MacOsStyleSwitcher() {
   const [updateReport, setUpdateReport] = useState<UpdateCheckReport | null>(null);
   const [osManager, setOsManager] = useState<OsManagerState | null>(null);
   const [usbReport, setUsbReport] = useState<UsbInspectionReport | null>(null);
+  const [connectivity, setConnectivity] = useState<LiveConnectivityState | null>(null);
   const [linuxAttachCmd, setLinuxAttachCmd] = useState<string>("");
   const [selectedId, setSelectedId] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [explainerOpen, setExplainerOpen] = useState(false);
   const [installerOpen, setInstallerOpen] = useState(false);
+  const [ccOpen, setCcOpen] = useState(false);
+  const [ccTab, setCcTab] = useState<ControlCenterTab>("wifi");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [supportOpen, setSupportOpen] = useState(false);
   const [feedback, setFeedback] = useState<{
@@ -101,22 +110,9 @@ function MacOsStyleSwitcher() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [ov, bt, wifi, attachCmd, upd, mgr, usb] = await Promise.all([
-        getSwitcherOverview(),
-        getBluetoothReport(),
-        getWifiReport(),
-        getLinuxAttachCommand(),
-        checkUpdates("github"),
-        getOsManagerState(),
-        inspectUsbDrives(),
-      ]);
+      // Phase 1: Immediately load core OS list without waiting on wireless/USB scans
+      const ov = await getSwitcherOverview();
       setOverview(ov);
-      setBtReport(bt);
-      setWifiReport(wifi);
-      setLinuxAttachCmd(attachCmd);
-      setUpdateReport(upd);
-      setOsManager(mgr);
-      setUsbReport(usb);
       setSelectedId((prev) => {
         const stillValid = ov.config.entries.some(
           (e) =>
@@ -125,6 +121,17 @@ function MacOsStyleSwitcher() {
         );
         return stillValid ? prev : ov.default_target_os;
       });
+
+      // Phase 2: Stream wireless, Bluetooth, USB, and update status asynchronously
+      void Promise.allSettled([
+        getBluetoothReport().then(setBtReport),
+        getWifiReport().then(setWifiReport),
+        getLinuxAttachCommand().then(setLinuxAttachCmd),
+        checkUpdates("github").then(setUpdateReport),
+        getOsManagerState().then(setOsManager),
+        inspectUsbDrives().then(setUsbReport),
+        getConnectivityState().then(setConnectivity),
+      ]);
     } catch (err) {
       setFeedback({ message: `Could not load system info: ${String(err)}` });
     }
@@ -552,8 +559,11 @@ function MacOsStyleSwitcher() {
             >
               <button
                 type="button"
-                onClick={handleSyncWifi}
-                title="Click to sync Wi-Fi profiles across Windows & Linux"
+                onClick={() => {
+                  setCcTab("wifi");
+                  setCcOpen(true);
+                }}
+                title="Connect Wi-Fi or sync saved networks across Windows & Linux"
                 className="liquid-glass-pill group flex items-center gap-2.5 rounded-2xl border border-white/15 px-3 py-2 text-left transition hover:border-sky-400/50"
               >
                 <div className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-sky-500/20 text-sky-300">
@@ -562,17 +572,22 @@ function MacOsStyleSwitcher() {
                 <div className="min-w-0">
                   <div className="text-[11px] font-semibold text-white">Wi-Fi</div>
                   <div className="truncate text-[10px] text-slate-300">
-                    {wifiReport
-                      ? `${wifiReport.profiles.filter((p) => p.synced).length}/${wifiReport.profiles.length} Synced`
-                      : "Checking..."}
+                    {connectivity?.connected_ssid
+                      ? connectivity.connected_ssid
+                      : wifiReport
+                      ? `${wifiReport.profiles.length} Sync`
+                      : "Scan & Connect"}
                   </div>
                 </div>
               </button>
 
               <button
                 type="button"
-                onClick={handleSyncBt}
-                title="Click to sync Bluetooth keys so headphones & mice stay paired"
+                onClick={() => {
+                  setCcTab("bluetooth");
+                  setCcOpen(true);
+                }}
+                title="Connect Bluetooth devices & sync keys across OSes"
                 className="liquid-glass-pill group flex items-center gap-2.5 rounded-2xl border border-white/15 px-3 py-2 text-left transition hover:border-indigo-400/50"
               >
                 <div className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-indigo-500/20 text-indigo-300">
@@ -581,26 +596,35 @@ function MacOsStyleSwitcher() {
                 <div className="min-w-0">
                   <div className="text-[11px] font-semibold text-white">Bluetooth</div>
                   <div className="truncate text-[10px] text-slate-300">
-                    {btReport
+                    {connectivity
+                      ? `${connectivity.bluetooth_devices.length} Devices`
+                      : btReport
                       ? `${btReport.synced_count}/${btReport.total_count} Paired`
-                      : "Checking..."}
+                      : "Detecting..."}
                   </div>
                 </div>
               </button>
 
               <button
                 type="button"
-                onClick={() => setSettingsOpen(true)}
-                title="Keyboard, Mouse, Trackpad & USB-C Docks"
+                onClick={() => {
+                  setCcTab("hardware");
+                  setCcOpen(true);
+                }}
+                title="View auto-detected keyboards, mice, trackpads & docks"
                 className="liquid-glass-pill group flex items-center gap-2.5 rounded-2xl border border-white/15 px-3 py-2 text-left transition hover:border-emerald-400/50"
               >
                 <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-300">
                   <Keyboard className="h-3.5 w-3.5" />
                 </div>
                 <div className="min-w-0">
-                  <div className="text-[11px] font-semibold text-white">Peripherals</div>
+                  <div className="text-[11px] font-semibold text-white">Keys &amp; Mouse</div>
                   <div className="truncate text-[10px] text-emerald-300">
-                    {overview.peripherals.all_ready ? "25ms Ready" : "Check Needed"}
+                    {(overview.peripherals.detected_devices?.length ?? 0) > 0
+                      ? `${overview.peripherals.detected_devices?.length} Auto-Detected`
+                      : overview.peripherals.all_ready
+                      ? "25ms Ready"
+                      : "Check Needed"}
                   </div>
                 </div>
               </button>
@@ -745,6 +769,17 @@ function MacOsStyleSwitcher() {
         open={explainerOpen}
         onClose={() => setExplainerOpen(false)}
         onOpenInstaller={() => setInstallerOpen(true)}
+      />
+
+      <ControlCenterDrawer
+        open={ccOpen}
+        initialTab={ccTab}
+        onClose={() => setCcOpen(false)}
+        connectivity={connectivity}
+        peripherals={overview?.peripherals ?? null}
+        onRefresh={refreshAll}
+        onSyncWifi={handleSyncWifi}
+        onSyncBluetooth={handleSyncBt}
       />
 
       <OsInstallerModal

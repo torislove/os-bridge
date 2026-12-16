@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+use crate::cmd_exec::run_hidden_powershell;
 use crate::efi::{is_dry_run, load_config, save_config, with_esp_root};
 use crate::switch::current_os_id;
 use os_bridge_shared::OsEntry;
@@ -226,16 +228,12 @@ fn detect_removable_usb_drives(dry_run: bool) -> Vec<RemovableUsbDrive> {
     let mut list = Vec::new();
     #[cfg(target_os = "windows")]
     {
-        if let Ok(out) = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Get-Volume | Where-Object { $_.DriveType -eq 'Removable' -and $_.DriveLetter } | ForEach-Object { \"$($_.DriveLetter):|$($_.FileSystemLabel)|$([math]::Round($_.Size / 1GB, 1))\" }",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Ok(out) = run_hidden_powershell(
+            "Get-Volume | Where-Object { $_.DriveType -eq 'Removable' -and $_.DriveLetter } | ForEach-Object { \"$($_.DriveLetter):|$($_.FileSystemLabel)|$([math]::Round($_.Size / 1GB, 1))\" }",
+            2500,
+        ) {
+            if out.success {
+                for line in out.stdout.lines() {
                     let parts: Vec<&str> = line.trim().split('|').collect();
                     if parts.len() == 3 {
                         list.push(RemovableUsbDrive {

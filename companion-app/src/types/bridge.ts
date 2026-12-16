@@ -146,6 +146,13 @@ export interface FirmwareReadiness {
   summary: string;
 }
 
+export interface DetectedHardwareDevice {
+  name: string;
+  category: "keyboard" | "mouse" | "controller" | "display" | string;
+  connection: string;
+  status: string;
+}
+
 export interface PeripheralCheck {
   id: string;
   name: string;
@@ -160,6 +167,37 @@ export interface PeripheralsReport {
   check_duration_ms: number;
   all_ready: boolean;
   items: PeripheralCheck[];
+  detected_devices?: DetectedHardwareDevice[];
+}
+
+export interface WifiNetworkInfo {
+  ssid: string;
+  signal_percent: number;
+  security: string;
+  connected: boolean;
+  saved: boolean;
+  band: string;
+}
+
+export interface BluetoothDeviceLive {
+  name: string;
+  address_or_id: string;
+  kind: "audio" | "keyboard" | "mouse" | "controller" | "other" | string;
+  status: string;
+  connected: boolean;
+  synced_cross_os: boolean;
+}
+
+export interface LiveConnectivityState {
+  dry_run: boolean;
+  scan_duration_ms: number;
+  wifi_adapter_name: string;
+  wifi_enabled: boolean;
+  connected_ssid: string | null;
+  wifi_networks: WifiNetworkInfo[];
+  bluetooth_enabled: boolean;
+  bluetooth_devices: BluetoothDeviceLive[];
+  summary: string;
 }
 
 export interface ActionNotice {

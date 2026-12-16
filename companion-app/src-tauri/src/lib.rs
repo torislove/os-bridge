@@ -1,5 +1,7 @@
 mod bluetooth;
 mod bootnext;
+mod cmd_exec;
+mod connectivity;
 mod efi;
 mod efi_setup;
 mod esp_windows;
@@ -15,6 +17,10 @@ mod usb_detector;
 mod wifi;
 
 use bluetooth::{inspect_bluetooth_keys, sync_bluetooth_keys, BluetoothSyncReport};
+use connectivity::{
+    connect_bluetooth_device, connect_wifi_network, inspect_live_connectivity,
+    LiveConnectivityState,
+};
 use efi::{is_dry_run, load_config, save_config};
 use efi_setup::{
     deactivate_os_bridge, inspect_efi_setup, install_or_backup_efi, reactivate_os_bridge,
@@ -39,7 +45,6 @@ use rufus_bridge::{
     bundle_os_bridge_on_usb, detect_rufus, install_rufus_via_winget, launch_rufus, RufusStatus,
 };
 use serde::Serialize;
-use usb_detector::{boot_from_usb_next, inspect_usb_drives, UsbInspectionReport};
 use switch::{
     current_os_id, default_target_os_id, reboot_to_bios, simulate_boot_into as sim_boot_into,
     switch_to_os, SwitchResult,
@@ -51,6 +56,7 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use updater::{check_for_updates, rollback_ab_update, stage_ab_update, UpdateCheckReport};
+use usb_detector::{boot_from_usb_next, inspect_usb_drives, UsbInspectionReport};
 use wifi::{inspect_wifi_profiles, sync_wifi_profiles, WifiSyncReport};
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,266 +80,344 @@ fn build_snapshot(config: BridgeConfig, config_path: String) -> AppStateSnapshot
     }
 }
 
-#[tauri::command]
-fn get_switcher_overview() -> Result<SwitcherOverview, String> {
-    build_switcher_overview()
+async fn run_bg<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("Background task error: {e}"))
+}
+
+async fn run_bg_res<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("Background task error: {e}"))?
 }
 
 #[tauri::command]
-fn dismiss_notice_cmd(notice_id: String) -> Result<(), String> {
-    dismiss_notice(&notice_id)
+async fn get_switcher_overview() -> Result<SwitcherOverview, String> {
+    run_bg_res(build_switcher_overview).await
 }
 
 #[tauri::command]
-fn get_peripherals_report_cmd() -> PeripheralsReport {
-    inspect_all_peripherals()
+async fn dismiss_notice_cmd(notice_id: String) -> Result<(), String> {
+    run_bg_res(move || dismiss_notice(&notice_id)).await
 }
 
 #[tauri::command]
-fn get_app_state() -> Result<AppStateSnapshot, String> {
-    let (config, path) = load_config()?;
-    Ok(build_snapshot(config, path.display().to_string()))
+async fn get_peripherals_report_cmd() -> Result<PeripheralsReport, String> {
+    run_bg(inspect_all_peripherals).await
 }
 
 #[tauri::command]
-fn save_bridge_config(config: BridgeConfig) -> Result<AppStateSnapshot, String> {
-    let path = save_config(&config)?;
-    let (fresh, _) = load_config()?;
-    Ok(build_snapshot(fresh, path.display().to_string()))
+async fn get_connectivity_state_cmd() -> Result<LiveConnectivityState, String> {
+    run_bg(inspect_live_connectivity).await
 }
 
 #[tauri::command]
-fn upsert_os_entry(entry: OsEntry) -> Result<AppStateSnapshot, String> {
-    let (mut cfg, _) = load_config()?;
-    let norm_id = entry.id.trim().to_ascii_lowercase();
-    cfg.entries.retain(|e| !e.id.eq_ignore_ascii_case(&norm_id));
-    cfg.entries.push(entry);
-    let path = save_config(&cfg)?;
-    let (fresh, _) = load_config()?;
-    Ok(build_snapshot(fresh, path.display().to_string()))
+async fn connect_wifi_cmd(ssid: String, password: Option<String>) -> Result<String, String> {
+    run_bg_res(move || connect_wifi_network(&ssid, password.as_deref())).await
 }
 
 #[tauri::command]
-fn remove_os_entry(os_id: String) -> Result<AppStateSnapshot, String> {
-    let (mut cfg, _) = load_config()?;
-    cfg.entries.retain(|e| !e.id.eq_ignore_ascii_case(&os_id));
-    cfg.clear_hibernated(&os_id);
-    if cfg.default_os.eq_ignore_ascii_case(&os_id) {
-        if let Some(first) = cfg.entries.first() {
-            cfg.default_os = first.id.clone();
+async fn connect_bluetooth_cmd(name_or_id: String) -> Result<String, String> {
+    run_bg_res(move || connect_bluetooth_device(&name_or_id)).await
+}
+
+#[tauri::command]
+async fn get_app_state() -> Result<AppStateSnapshot, String> {
+    run_bg_res(|| {
+        let (config, path) = load_config()?;
+        Ok(build_snapshot(config, path.display().to_string()))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn save_bridge_config(config: BridgeConfig) -> Result<AppStateSnapshot, String> {
+    run_bg_res(move || {
+        let path = save_config(&config)?;
+        let (fresh, _) = load_config()?;
+        Ok(build_snapshot(fresh, path.display().to_string()))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn upsert_os_entry(entry: OsEntry) -> Result<AppStateSnapshot, String> {
+    run_bg_res(move || {
+        let (mut cfg, _) = load_config()?;
+        let norm_id = entry.id.trim().to_ascii_lowercase();
+        cfg.entries.retain(|e| !e.id.eq_ignore_ascii_case(&norm_id));
+        cfg.entries.push(entry);
+        let path = save_config(&cfg)?;
+        let (fresh, _) = load_config()?;
+        Ok(build_snapshot(fresh, path.display().to_string()))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn remove_os_entry(os_id: String) -> Result<AppStateSnapshot, String> {
+    run_bg_res(move || {
+        let (mut cfg, _) = load_config()?;
+        cfg.entries.retain(|e| !e.id.eq_ignore_ascii_case(&os_id));
+        cfg.clear_hibernated(&os_id);
+        if cfg.default_os.eq_ignore_ascii_case(&os_id) {
+            if let Some(first) = cfg.entries.first() {
+                cfg.default_os = first.id.clone();
+            }
         }
-    }
-    let path = save_config(&cfg)?;
-    let (fresh, _) = load_config()?;
-    Ok(build_snapshot(fresh, path.display().to_string()))
+        let path = save_config(&cfg)?;
+        let (fresh, _) = load_config()?;
+        Ok(build_snapshot(fresh, path.display().to_string()))
+    })
+    .await
 }
 
 #[tauri::command]
-fn simulate_boot_into(os_id: String) -> Result<AppStateSnapshot, String> {
-    sim_boot_into(&os_id)?;
-    let (fresh, path) = load_config()?;
-    Ok(build_snapshot(fresh, path.display().to_string()))
+async fn simulate_boot_into(os_id: String) -> Result<AppStateSnapshot, String> {
+    run_bg_res(move || {
+        sim_boot_into(&os_id)?;
+        let (fresh, path) = load_config()?;
+        Ok(build_snapshot(fresh, path.display().to_string()))
+    })
+    .await
 }
 
 #[tauri::command]
-fn clear_hibernated_flag(os_id: String) -> Result<AppStateSnapshot, String> {
-    let (mut cfg, _) = load_config()?;
-    cfg.clear_hibernated(&os_id);
-    let path = save_config(&cfg)?;
-    Ok(build_snapshot(cfg, path.display().to_string()))
+async fn clear_hibernated_flag(os_id: String) -> Result<AppStateSnapshot, String> {
+    run_bg_res(move || {
+        let (mut cfg, _) = load_config()?;
+        cfg.clear_hibernated(&os_id);
+        let path = save_config(&cfg)?;
+        Ok(build_snapshot(cfg, path.display().to_string()))
+    })
+    .await
 }
 
 #[tauri::command]
-fn switch_os(
+async fn switch_os(
     target_os: Option<String>,
     switch_mode: Option<String>,
 ) -> Result<SwitchResult, String> {
-    switch_to_os(target_os, switch_mode)
+    run_bg_res(move || switch_to_os(target_os, switch_mode)).await
 }
 
 #[tauri::command]
-fn reboot_to_bios_cmd() -> Result<String, String> {
-    reboot_to_bios()
+async fn reboot_to_bios_cmd() -> Result<String, String> {
+    run_bg_res(reboot_to_bios).await
 }
 
 #[tauri::command]
-fn get_guards_report() -> Result<GuardsReport, String> {
-    inspect_all_guards()
+async fn get_guards_report() -> Result<GuardsReport, String> {
+    run_bg_res(inspect_all_guards).await
 }
 
 #[tauri::command]
-fn fix_utc_clock() -> Result<GuardActionResult, String> {
-    apply_utc_clock_fix()
+async fn fix_utc_clock() -> Result<GuardActionResult, String> {
+    run_bg_res(apply_utc_clock_fix).await
 }
 
 #[tauri::command]
-fn fix_fast_startup_cmd() -> Result<GuardActionResult, String> {
-    apply_disable_fast_startup()
+async fn fix_fast_startup_cmd() -> Result<GuardActionResult, String> {
+    run_bg_res(apply_disable_fast_startup).await
 }
 
 #[tauri::command]
-fn heal_boot_order_cmd() -> Result<GuardActionResult, String> {
-    heal_boot_order()
+async fn heal_boot_order_cmd() -> Result<GuardActionResult, String> {
+    run_bg_res(heal_boot_order).await
 }
 
 #[tauri::command]
-fn enforce_ntfs_lockout_cmd() -> Result<GuardActionResult, String> {
-    enforce_ntfs_lockout()
+async fn enforce_ntfs_lockout_cmd() -> Result<GuardActionResult, String> {
+    run_bg_res(enforce_ntfs_lockout).await
 }
 
 #[tauri::command]
-fn fix_all_guards_cmd() -> Result<Vec<GuardActionResult>, String> {
-    fix_all_guards()
+async fn fix_all_guards_cmd() -> Result<Vec<GuardActionResult>, String> {
+    run_bg_res(fix_all_guards).await
 }
 
 #[tauri::command]
-fn get_bluetooth_report() -> Result<BluetoothSyncReport, String> {
-    inspect_bluetooth_keys()
+async fn get_bluetooth_report() -> Result<BluetoothSyncReport, String> {
+    run_bg_res(inspect_bluetooth_keys).await
 }
 
 #[tauri::command]
-fn sync_bluetooth_keys_cmd() -> Result<BluetoothSyncReport, String> {
-    sync_bluetooth_keys()
+async fn sync_bluetooth_keys_cmd() -> Result<BluetoothSyncReport, String> {
+    run_bg_res(sync_bluetooth_keys).await
 }
 
 #[tauri::command]
-fn get_wifi_report() -> Result<WifiSyncReport, String> {
-    inspect_wifi_profiles()
+async fn get_wifi_report() -> Result<WifiSyncReport, String> {
+    run_bg_res(inspect_wifi_profiles).await
 }
 
 #[tauri::command]
-fn set_wifi_sync_enabled(enabled: bool) -> Result<WifiSyncReport, String> {
-    let (mut cfg, _) = load_config()?;
-    cfg.wifi_sync_enabled = enabled;
-    save_config(&cfg)?;
-    inspect_wifi_profiles()
+async fn set_wifi_sync_enabled(enabled: bool) -> Result<WifiSyncReport, String> {
+    run_bg_res(move || {
+        let (mut cfg, _) = load_config()?;
+        cfg.wifi_sync_enabled = enabled;
+        save_config(&cfg)?;
+        inspect_wifi_profiles()
+    })
+    .await
 }
 
 #[tauri::command]
-fn sync_wifi_profiles_cmd() -> Result<WifiSyncReport, String> {
-    sync_wifi_profiles()
+async fn sync_wifi_profiles_cmd() -> Result<WifiSyncReport, String> {
+    run_bg_res(sync_wifi_profiles).await
 }
 
 #[tauri::command]
-fn get_efi_setup_status() -> Result<EfiSetupStatus, String> {
-    inspect_efi_setup()
+async fn get_efi_setup_status() -> Result<EfiSetupStatus, String> {
+    run_bg_res(inspect_efi_setup).await
 }
 
 #[tauri::command]
-fn install_efi_cmd() -> Result<EfiSetupStatus, String> {
-    install_or_backup_efi()
+async fn install_efi_cmd() -> Result<EfiSetupStatus, String> {
+    run_bg_res(install_or_backup_efi).await
 }
 
 #[tauri::command]
-fn restore_efi_backup_cmd() -> Result<EfiSetupStatus, String> {
-    restore_efi_backup()
+async fn restore_efi_backup_cmd() -> Result<EfiSetupStatus, String> {
+    run_bg_res(restore_efi_backup).await
 }
 
 #[tauri::command]
-fn deactivate_os_bridge_cmd() -> Result<EfiSetupStatus, String> {
-    deactivate_os_bridge()
+async fn deactivate_os_bridge_cmd() -> Result<EfiSetupStatus, String> {
+    run_bg_res(deactivate_os_bridge).await
 }
 
 #[tauri::command]
-fn reactivate_os_bridge_cmd() -> Result<EfiSetupStatus, String> {
-    reactivate_os_bridge()
+async fn reactivate_os_bridge_cmd() -> Result<EfiSetupStatus, String> {
+    run_bg_res(reactivate_os_bridge).await
 }
 
 #[tauri::command]
-fn get_linux_attach_command() -> String {
-    "sudo bash /path/to/os-bridge/scripts/attach-linux.sh".to_string()
+async fn get_linux_attach_command() -> Result<String, String> {
+    run_bg(|| {
+        if let Some(script) = [
+            std::path::PathBuf::from("scripts/attach-linux.sh"),
+            std::path::PathBuf::from("../scripts/attach-linux.sh"),
+            std::path::PathBuf::from("../../scripts/attach-linux.sh"),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+        {
+            return format!("sudo bash \"{}\"", script.display());
+        }
+        "curl -fsSL https://raw.githubusercontent.com/torislove/os-bridge/main/scripts/attach-linux.sh | sudo bash".into()
+    })
+    .await
 }
 
 #[tauri::command]
-fn check_updates_cmd(channel: String, repo_slug: String) -> Result<UpdateCheckReport, String> {
-    check_for_updates(&channel, &repo_slug)
+async fn check_updates_cmd(
+    channel: String,
+    repo_slug: String,
+) -> Result<UpdateCheckReport, String> {
+    run_bg_res(move || check_for_updates(&channel, &repo_slug)).await
 }
 
 #[tauri::command]
-fn stage_ab_update_cmd(
+async fn stage_ab_update_cmd(
     source: String,
     version: String,
     expected_sha256: Option<String>,
 ) -> Result<UpdateCheckReport, String> {
-    stage_ab_update(&source, &version, expected_sha256, None)
+    run_bg_res(move || stage_ab_update(&source, &version, expected_sha256, None)).await
 }
 
 #[tauri::command]
-fn rollback_update_cmd() -> Result<UpdateCheckReport, String> {
-    rollback_ab_update()
+async fn rollback_update_cmd() -> Result<UpdateCheckReport, String> {
+    run_bg_res(rollback_ab_update).await
 }
 
 #[tauri::command]
-fn get_os_manager_state() -> Result<OsManagerState, String> {
-    inspect_os_manager()
+async fn get_os_manager_state() -> Result<OsManagerState, String> {
+    run_bg_res(inspect_os_manager).await
 }
 
 #[tauri::command]
-fn quarantine_os_cmd(os_id: String) -> Result<OsManagerState, String> {
-    quarantine_os(&os_id)
+async fn quarantine_os_cmd(os_id: String) -> Result<OsManagerState, String> {
+    run_bg_res(move || quarantine_os(&os_id)).await
 }
 
 #[tauri::command]
-fn restore_quarantined_os_cmd(os_id: String) -> Result<OsManagerState, String> {
-    restore_quarantined_os(&os_id)
+async fn restore_quarantined_os_cmd(os_id: String) -> Result<OsManagerState, String> {
+    run_bg_res(move || restore_quarantined_os(&os_id)).await
 }
 
 #[tauri::command]
-fn purge_quarantined_os_cmd(os_id: String, confirm_text: String) -> Result<OsManagerState, String> {
-    purge_quarantined_entry(&os_id, &confirm_text)
+async fn purge_quarantined_os_cmd(
+    os_id: String,
+    confirm_text: String,
+) -> Result<OsManagerState, String> {
+    run_bg_res(move || purge_quarantined_entry(&os_id, &confirm_text)).await
 }
 
 #[tauri::command]
-fn prepare_usb_installer_cmd(distro_id: String, usb_id: String) -> Result<UsbInstallerPlan, String> {
-    prepare_usb_installer(&distro_id, &usb_id)
+async fn prepare_usb_installer_cmd(
+    distro_id: String,
+    usb_id: String,
+) -> Result<UsbInstallerPlan, String> {
+    run_bg_res(move || prepare_usb_installer(&distro_id, &usb_id)).await
 }
 
 #[tauri::command]
-fn inspect_usb_drives_cmd() -> UsbInspectionReport {
-    inspect_usb_drives()
+async fn inspect_usb_drives_cmd() -> Result<UsbInspectionReport, String> {
+    run_bg(inspect_usb_drives).await
 }
 
 #[tauri::command]
-fn boot_from_usb_cmd(usb_id: String) -> Result<String, String> {
-    boot_from_usb_next(&usb_id)
+async fn boot_from_usb_cmd(usb_id: String) -> Result<String, String> {
+    run_bg_res(move || boot_from_usb_next(&usb_id)).await
 }
 
 #[tauri::command]
-fn detect_rufus_cmd() -> RufusStatus {
-    detect_rufus()
+async fn detect_rufus_cmd() -> Result<RufusStatus, String> {
+    run_bg(detect_rufus).await
 }
 
 #[tauri::command]
-fn launch_rufus_cmd(iso_path: Option<String>) -> Result<String, String> {
-    launch_rufus(iso_path)
+async fn launch_rufus_cmd(iso_path: Option<String>) -> Result<String, String> {
+    run_bg_res(move || launch_rufus(iso_path)).await
 }
 
 #[tauri::command]
-fn install_rufus_winget_cmd() -> Result<String, String> {
-    install_rufus_via_winget()
+async fn install_rufus_winget_cmd() -> Result<String, String> {
+    run_bg_res(install_rufus_via_winget).await
 }
 
 #[tauri::command]
-fn bundle_os_bridge_on_usb_cmd(usb_id: String) -> Result<String, String> {
-    bundle_os_bridge_on_usb(&usb_id)
+async fn bundle_os_bridge_on_usb_cmd(usb_id: String) -> Result<String, String> {
+    run_bg_res(move || bundle_os_bridge_on_usb(&usb_id)).await
 }
 
 #[tauri::command]
-fn inspect_disk_layout_cmd() -> Result<DiskLayoutReport, String> {
-    inspect_disk_layout()
+async fn inspect_disk_layout_cmd() -> Result<DiskLayoutReport, String> {
+    run_bg_res(inspect_disk_layout).await
 }
 
 #[tauri::command]
-fn preview_shrink_cmd(free_space_gb: f64) -> Result<ShrinkPreviewPlan, String> {
-    preview_shrink_plan(free_space_gb)
+async fn preview_shrink_cmd(free_space_gb: f64) -> Result<ShrinkPreviewPlan, String> {
+    run_bg_res(move || preview_shrink_plan(free_space_gb)).await
 }
 
 #[tauri::command]
-fn execute_safe_shrink_cmd(
+async fn execute_safe_shrink_cmd(
     free_space_gb: f64,
     confirm_phrase: String,
 ) -> Result<ShrinkPreviewPlan, String> {
-    execute_safe_shrink(free_space_gb, &confirm_phrase)
+    run_bg_res(move || execute_safe_shrink(free_space_gb, &confirm_phrase)).await
 }
 
 #[tauri::command]
@@ -352,33 +436,33 @@ fn hide_tray_popover(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("Only http(s) URLs are allowed.".into());
-    }
+async fn open_external_url(url: String) -> Result<(), String> {
+    run_bg_res(move || {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err("Only http(s) URLs are allowed.".into());
+        }
 
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
-            .spawn()
-            .map_err(|e| format!("Failed to open URL: {e}"))?;
-        return Ok(());
-    }
+        #[cfg(target_os = "windows")]
+        {
+            cmd_exec::run_hidden_with_timeout("cmd", &["/C", "start", "", &url], 2000)?;
+            return Ok(());
+        }
 
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&url)
-            .spawn()
-            .map_err(|e| format!("Failed to open URL: {e}"))?;
-        return Ok(());
-    }
+        #[cfg(target_os = "linux")]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&url)
+                .spawn()
+                .map_err(|e| format!("Failed to open URL: {e}"))?;
+            return Ok(());
+        }
 
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    {
-        Err("Opening external URLs is not implemented on this OS.".into())
-    }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Err("Opening external URLs is not implemented on this OS.".into())
+        }
+    })
+    .await
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
@@ -499,12 +583,20 @@ pub fn run() {
                     "open" => show_main_window(app),
                     "quick" => toggle_tray_popover(app, None),
                     "switch" => {
-                        let _ = switch_to_os(None, Some("hibernate".into()));
-                        show_main_window(app);
-                        let _ = app.emit("os-bridge-refresh", ());
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = tauri::async_runtime::spawn_blocking(|| {
+                                switch_to_os(None, Some("hibernate".into()))
+                            })
+                            .await;
+                            show_main_window(&app_handle);
+                            let _ = app_handle.emit("os-bridge-refresh", ());
+                        });
                     }
                     "bios" => {
-                        let _ = reboot_to_bios();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = tauri::async_runtime::spawn_blocking(reboot_to_bios).await;
+                        });
                     }
                     "support" => {
                         show_main_window(app);
@@ -521,6 +613,9 @@ pub fn run() {
             get_switcher_overview,
             dismiss_notice_cmd,
             get_peripherals_report_cmd,
+            get_connectivity_state_cmd,
+            connect_wifi_cmd,
+            connect_bluetooth_cmd,
             get_app_state,
             save_bridge_config,
             upsert_os_entry,
@@ -598,6 +693,7 @@ mod tests {
         let periph = inspect_all_peripherals();
         assert_eq!(periph.items.len(), 5);
         assert!(periph.all_ready);
+        assert!(!periph.detected_devices.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -9,6 +9,7 @@ import type {
   EfiSetupStatus,
   GuardActionResult,
   GuardsReport,
+  LiveConnectivityState,
   OsEntry,
   OsManagerState,
   PeripheralsReport,
@@ -164,6 +165,20 @@ export async function getPeripheralsReport(): Promise<PeripheralsReport> {
       dry_run: true,
       check_duration_ms: 4,
       all_ready: true,
+      detected_devices: [
+        {
+          name: "Standard HID Keyboard",
+          category: "keyboard",
+          connection: "USB / Internal HID",
+          status: "Ready",
+        },
+        {
+          name: "Precision Trackpad / USB Mouse",
+          category: "mouse",
+          connection: "HID Pointer",
+          status: "Ready",
+        },
+      ],
       items: [
         {
           id: "wifi",
@@ -837,4 +852,69 @@ export async function executeSafeShrink(
     freeSpaceGb,
     confirmPhrase,
   });
+}
+
+export async function getConnectivityState(): Promise<LiveConnectivityState> {
+  if (!isTauriRuntime()) {
+    return {
+      dry_run: true,
+      scan_duration_ms: 6,
+      wifi_adapter_name: "Intel Wi-Fi 6E AX211 (Preview)",
+      wifi_enabled: true,
+      connected_ssid: "Home-5G",
+      wifi_networks: [
+        {
+          ssid: "Home-5G",
+          signal_percent: 94,
+          security: "WPA2-Personal",
+          connected: true,
+          saved: true,
+          band: "5 GHz",
+        },
+        {
+          ssid: "Studio-Mesh",
+          signal_percent: 78,
+          security: "WPA3-Personal",
+          connected: false,
+          saved: true,
+          band: "5 GHz",
+        },
+      ],
+      bluetooth_enabled: true,
+      bluetooth_devices: [
+        {
+          name: "Logitech MX Master 3S",
+          address_or_id: "aa:bb:cc:dd:ee:01",
+          kind: "mouse",
+          status: "Ready / Active",
+          connected: true,
+          synced_cross_os: true,
+        },
+        {
+          name: "Sony WH-1000XM5",
+          address_or_id: "aa:bb:cc:dd:ee:02",
+          kind: "audio",
+          status: "Paired",
+          connected: false,
+          synced_cross_os: false,
+        },
+      ],
+      summary: "Wi-Fi: Home-5G • 2 network(s) nearby • Bluetooth: 1/2 connected",
+    };
+  }
+  return invoke<LiveConnectivityState>("get_connectivity_state_cmd");
+}
+
+export async function connectWifi(ssid: string, password?: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `[Preview] Connected to Wi-Fi '${ssid}' and queued profile sync.`;
+  }
+  return invoke<string>("connect_wifi_cmd", { ssid, password: password || null });
+}
+
+export async function connectBluetooth(nameOrId: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `[Preview] Connected Bluetooth device '${nameOrId}' cleanly.`;
+  }
+  return invoke<string>("connect_bluetooth_cmd", { nameOrId });
 }

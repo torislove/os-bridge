@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+use crate::cmd_exec::run_hidden_powershell;
 use crate::efi::is_dry_run;
 use serde::Serialize;
 use std::fs;
@@ -242,12 +244,9 @@ Get-Volume | Where-Object { $_.DriveType -eq 'Removable' -and $_.DriveLetter } |
   "$($dl):|$($_.FileSystemLabel)|$([math]::Round($_.Size / 1GB, 1))|$([math]::Round($_.SizeRemaining / 1GB, 1))|$($_.FileSystemType)|$style"
 }
 "#;
-        if let Ok(res) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", script])
-            .output()
-        {
-            if res.status.success() {
-                for line in String::from_utf8_lossy(&res.stdout).lines() {
+        if let Ok(res) = run_hidden_powershell(script, 2500) {
+            if res.success {
+                for line in res.stdout.lines() {
                     let parts: Vec<&str> = line.trim().split('|').collect();
                     if parts.len() == 6 {
                         let id = parts[0].to_string();
@@ -300,7 +299,7 @@ Get-Volume | Where-Object { $_.DriveType -eq 'Removable' -and $_.DriveLetter } |
             .output()
         {
             if res.status.success() {
-                for line in String::from_utf8_lossy(&res.stdout).lines() {
+                for line in res.stdout.lines() {
                     let cols: Vec<&str> = line.split_whitespace().collect();
                     if cols.len() >= 4 && cols[2] == "1" {
                         let mount = cols[3];
