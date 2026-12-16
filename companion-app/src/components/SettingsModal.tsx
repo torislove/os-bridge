@@ -71,6 +71,7 @@ interface SettingsModalProps {
   onRestoreQuarantinedOs: (osId: string) => Promise<void>;
   onPurgeQuarantinedOs: (osId: string, confirmText: string) => Promise<void>;
   onPrepareUsbInstall: (distroId: string, usbId: string) => Promise<UsbInstallerPlan>;
+  onOpenInstaller?: () => void;
   onOpenSupport: () => void;
 }
 
@@ -211,6 +212,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRestoreQuarantinedOs,
   onPurgeQuarantinedOs,
   onPrepareUsbInstall,
+  onOpenInstaller,
   onOpenSupport,
 }) => {
   const [section, setSection] = useState<
@@ -650,9 +652,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               {/* Safe USB Installer Wizard */}
               <div className="space-y-2.5 rounded-2xl border border-sky-500/25 bg-sky-500/5 p-3.5">
-                <div className="flex items-center gap-2 text-xs font-semibold text-sky-300">
-                  <Usb className="h-4 w-4" />
-                  Install a New Linux OS Safely (USB Pendrive Only)
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-sky-300">
+                    <Usb className="h-4 w-4" />
+                    Install a New OS Safely (Rufus, Bootable USB &amp; Auto-Partition)
+                  </div>
+                  {onOpenInstaller && (
+                    <button
+                      type="button"
+                      onClick={onOpenInstaller}
+                      className="rounded-full bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+                    >
+                      Open Guided 4-Step Wizard
+                    </button>
+                  )}
                 </div>
                 <p className="text-[11px] text-slate-300">{osManager?.free_disk_hint}</p>
                 <div className="grid gap-2 sm:grid-cols-3">

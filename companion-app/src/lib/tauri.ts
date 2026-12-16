@@ -5,16 +5,20 @@ import type {
   AppStateSnapshot,
   BluetoothSyncReport,
   BridgeConfig,
+  DiskLayoutReport,
   EfiSetupStatus,
   GuardActionResult,
   GuardsReport,
   OsEntry,
   OsManagerState,
   PeripheralsReport,
+  RufusStatus,
+  ShrinkPreviewPlan,
   SwitcherOverview,
   SwitchMode,
   SwitchResult,
   UpdateCheckReport,
+  UsbInspectionReport,
   UsbInstallerPlan,
   WifiSyncReport,
 } from "../types/bridge";
@@ -688,4 +692,149 @@ export async function openExternalUrl(url: string): Promise<void> {
     return;
   }
   return invoke("open_external_url", { url });
+}
+
+export async function inspectUsbDrives(): Promise<UsbInspectionReport> {
+  if (!isTauriRuntime()) {
+    return {
+      dry_run: true,
+      bootable_count: 1,
+      summary: "1 bootable UEFI pendrive detected and ready to launch without pressing F12.",
+      drives: [
+        {
+          id: "USB-PREVIEW",
+          label: "Ubuntu + OS-Bridge USB",
+          size_gb: 32,
+          free_gb: 26.4,
+          filesystem: "FAT32",
+          partition_style: "GPT",
+          uefi_bootable: true,
+          detected_payload: "Ubuntu 24.04 LTS Live Installer",
+          ventoy_isos: [],
+          legacy_warning: null,
+          os_bridge_bundled: true,
+          is_preview: true,
+        },
+      ],
+    };
+  }
+  return invoke<UsbInspectionReport>("inspect_usb_drives_cmd");
+}
+
+export async function bootFromUsbNext(usbId: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `[Preview] Armed UEFI BootNext for USB '${usbId}'. Next reboot launches straight into the pendrive installer.`;
+  }
+  return invoke<string>("boot_from_usb_cmd", { usbId });
+}
+
+export async function detectRufus(): Promise<RufusStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      installed: false,
+      exe_path: null,
+      platform_supported: true,
+      winget_available: true,
+      license_note:
+        "Rufus (GPLv3) runs as a standalone external app alongside MIT OS-Bridge.",
+      message:
+        "Install official Rufus in 1 click via winget or place rufus.exe in Downloads.",
+    };
+  }
+  return invoke<RufusStatus>("detect_rufus_cmd");
+}
+
+export async function launchRufus(isoPath?: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `[Preview] Launched Rufus pre-loaded with ${isoPath || "selected ISO"} (--filesystem FAT32 --gui).`;
+  }
+  return invoke<string>("launch_rufus_cmd", { isoPath: isoPath || null });
+}
+
+export async function installRufusViaWinget(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "[Preview] Installed official signed Rufus via winget.";
+  }
+  return invoke<string>("install_rufus_winget_cmd");
+}
+
+export async function bundleOsBridgeOnUsb(usbId: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `[Preview] Copied OS-Bridge auto-attach bundle (attach-linux.sh + Wi-Fi/BT keys) onto ${usbId}.`;
+  }
+  return invoke<string>("bundle_os_bridge_on_usb_cmd", { usbId });
+}
+
+export async function inspectDiskLayout(): Promise<DiskLayoutReport> {
+  if (!isTauriRuntime()) {
+    const base = {
+      dry_run: true,
+      disk_name: "NVMe SSD (Preview Disk)",
+      total_gb: 512,
+      resizable_drive: "C:",
+      current_drive_gb: 496,
+      min_drive_gb: 240,
+      max_shrinkable_gb: 256,
+      recommended_linux_gb: 60,
+      gates_passed: true,
+      gates: [
+        { id: "ac_power", label: "AC Power / Battery Safe", passed: true, detail: "AC charger verified." },
+        { id: "smart_health", label: "Disk SMART Health", passed: true, detail: "Primary NVMe reports Healthy." },
+        { id: "encryption", label: "BitLocker / Encryption Guard", passed: true, detail: "No blocking BitLocker lock." },
+        { id: "system_lock", label: "EFI / MSR / Recovery Locked Safe", passed: true, detail: "System partitions protected." },
+        { id: "kernel_limit", label: "Unmovable Files Checked", passed: true, detail: "Up to 256.0 GB safely shrinkable." },
+        { id: "headroom", label: "Minimum Free Space Kept", passed: true, detail: "Keeps >= 99.2 GB free on C:." },
+        { id: "online_api", label: "Non-Destructive Online Resize", passed: true, detail: "Zero file loss unallocated carve." },
+      ],
+      current_segments: [
+        { label: "EFI System", kind: "efi" as const, size_gb: 0.5, percent: 0.1, locked: true },
+        { label: "Current OS (C:)", kind: "windows" as const, size_gb: 496, percent: 96.9, locked: false },
+        { label: "Recovery", kind: "recovery" as const, size_gb: 15.5, percent: 3.0, locked: true },
+      ],
+      summary: "Up to 256.0 GB can be safely reserved as unallocated space.",
+    };
+    return base;
+  }
+  return invoke<DiskLayoutReport>("inspect_disk_layout_cmd");
+}
+
+export async function previewShrinkPlan(freeSpaceGb: number): Promise<ShrinkPreviewPlan> {
+  if (!isTauriRuntime()) {
+    const layout = await inspectDiskLayout();
+    const afterWin = Math.round((layout.current_drive_gb - freeSpaceGb) * 10) / 10;
+    return {
+      dry_run: true,
+      target_shrink_gb: freeSpaceGb,
+      windows_after_gb: afterWin,
+      before_segments: layout.current_segments,
+      after_segments: [
+        { label: "EFI System", kind: "efi", size_gb: 0.5, percent: 0.1, locked: true },
+        { label: "Current OS (C:)", kind: "windows", size_gb: afterWin, percent: (afterWin / 512) * 100, locked: false },
+        { label: "Free Space for New OS", kind: "free_new", size_gb: freeSpaceGb, percent: (freeSpaceGb / 512) * 100, locked: false },
+        { label: "Recovery", kind: "recovery", size_gb: 15.5, percent: 3.0, locked: true },
+      ],
+      gates_passed: true,
+      gates: layout.gates,
+      can_apply: true,
+      message: `Preview: C: becomes ${afterWin} GB and reserves ${freeSpaceGb} GB clean unallocated space.`,
+    };
+  }
+  return invoke<ShrinkPreviewPlan>("preview_shrink_cmd", { freeSpaceGb });
+}
+
+export async function executeSafeShrink(
+  freeSpaceGb: number,
+  confirmPhrase: string
+): Promise<ShrinkPreviewPlan> {
+  if (!isTauriRuntime()) {
+    const plan = await previewShrinkPlan(freeSpaceGb);
+    return {
+      ...plan,
+      message: `[Preview Simulation] All 7 safety gates verified! Simulated reserving ${freeSpaceGb} GB safely.`,
+    };
+  }
+  return invoke<ShrinkPreviewPlan>("execute_safe_shrink_cmd", {
+    freeSpaceGb,
+    confirmPhrase,
+  });
 }

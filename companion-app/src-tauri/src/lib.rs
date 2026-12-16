@@ -6,9 +6,12 @@ mod esp_windows;
 mod guards;
 mod intelligence;
 mod os_manager;
+mod partition;
 mod peripherals;
+mod rufus_bridge;
 mod switch;
 mod updater;
+mod usb_detector;
 mod wifi;
 
 use bluetooth::{inspect_bluetooth_keys, sync_bluetooth_keys, BluetoothSyncReport};
@@ -27,8 +30,16 @@ use os_manager::{
     inspect_os_manager, prepare_usb_installer, purge_quarantined_entry, quarantine_os,
     restore_quarantined_os, OsManagerState, UsbInstallerPlan,
 };
+use partition::{
+    execute_safe_shrink, inspect_disk_layout, preview_shrink_plan, DiskLayoutReport,
+    ShrinkPreviewPlan,
+};
 use peripherals::{inspect_all_peripherals, PeripheralsReport};
+use rufus_bridge::{
+    bundle_os_bridge_on_usb, detect_rufus, install_rufus_via_winget, launch_rufus, RufusStatus,
+};
 use serde::Serialize;
+use usb_detector::{boot_from_usb_next, inspect_usb_drives, UsbInspectionReport};
 use switch::{
     current_os_id, default_target_os_id, reboot_to_bios, simulate_boot_into as sim_boot_into,
     switch_to_os, SwitchResult,
@@ -278,6 +289,54 @@ fn prepare_usb_installer_cmd(distro_id: String, usb_id: String) -> Result<UsbIns
 }
 
 #[tauri::command]
+fn inspect_usb_drives_cmd() -> UsbInspectionReport {
+    inspect_usb_drives()
+}
+
+#[tauri::command]
+fn boot_from_usb_cmd(usb_id: String) -> Result<String, String> {
+    boot_from_usb_next(&usb_id)
+}
+
+#[tauri::command]
+fn detect_rufus_cmd() -> RufusStatus {
+    detect_rufus()
+}
+
+#[tauri::command]
+fn launch_rufus_cmd(iso_path: Option<String>) -> Result<String, String> {
+    launch_rufus(iso_path)
+}
+
+#[tauri::command]
+fn install_rufus_winget_cmd() -> Result<String, String> {
+    install_rufus_via_winget()
+}
+
+#[tauri::command]
+fn bundle_os_bridge_on_usb_cmd(usb_id: String) -> Result<String, String> {
+    bundle_os_bridge_on_usb(&usb_id)
+}
+
+#[tauri::command]
+fn inspect_disk_layout_cmd() -> Result<DiskLayoutReport, String> {
+    inspect_disk_layout()
+}
+
+#[tauri::command]
+fn preview_shrink_cmd(free_space_gb: f64) -> Result<ShrinkPreviewPlan, String> {
+    preview_shrink_plan(free_space_gb)
+}
+
+#[tauri::command]
+fn execute_safe_shrink_cmd(
+    free_space_gb: f64,
+    confirm_phrase: String,
+) -> Result<ShrinkPreviewPlan, String> {
+    execute_safe_shrink(free_space_gb, &confirm_phrase)
+}
+
+#[tauri::command]
 fn open_main_from_tray(app: tauri::AppHandle) {
     if let Some(pop) = app.get_webview_window("tray-popover") {
         let _ = pop.hide();
@@ -495,6 +554,15 @@ pub fn run() {
             restore_quarantined_os_cmd,
             purge_quarantined_os_cmd,
             prepare_usb_installer_cmd,
+            inspect_usb_drives_cmd,
+            boot_from_usb_cmd,
+            detect_rufus_cmd,
+            launch_rufus_cmd,
+            install_rufus_winget_cmd,
+            bundle_os_bridge_on_usb_cmd,
+            inspect_disk_layout_cmd,
+            preview_shrink_cmd,
+            execute_safe_shrink_cmd,
             open_main_from_tray,
             hide_tray_popover,
             open_external_url,

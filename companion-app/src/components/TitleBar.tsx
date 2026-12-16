@@ -35,7 +35,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   return (
     <header
       data-tauri-drag-region
-      className="flex h-12 shrink-0 items-center justify-between border-b border-white/[0.08] bg-white/[0.03] px-4 backdrop-blur-2xl"
+      className="liquid-glass flex h-12 shrink-0 items-center justify-between border-b border-white/[0.12] px-4"
     >
       {/* Left: Authentic macOS Traffic-Light Controls */}
       <div className="flex items-center gap-2">
@@ -79,7 +79,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       {/* Center: macOS Frosted Pill Title & Status */}
       <div
         data-tauri-drag-region
-        className="flex items-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.04] px-3.5 py-1 shadow-inner"
+        className="liquid-glass-pill flex items-center gap-2 rounded-full border border-white/[0.12] px-3.5 py-1"
       >
         <span data-tauri-drag-region className="text-xs font-semibold tracking-tight text-white">
           OS-Bridge

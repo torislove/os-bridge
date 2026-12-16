@@ -222,3 +222,76 @@ export interface UsbInstallerPlan {
   steps: string[];
   message: string;
 }
+
+export interface UsbDriveReport {
+  id: string;
+  label: string;
+  size_gb: number;
+  free_gb: number;
+  filesystem: string;
+  partition_style: string;
+  uefi_bootable: boolean;
+  detected_payload: string | null;
+  ventoy_isos: string[];
+  legacy_warning: string | null;
+  os_bridge_bundled: boolean;
+  is_preview: boolean;
+}
+
+export interface UsbInspectionReport {
+  dry_run: boolean;
+  drives: UsbDriveReport[];
+  bootable_count: number;
+  summary: string;
+}
+
+export interface RufusStatus {
+  installed: boolean;
+  exe_path: string | null;
+  platform_supported: boolean;
+  winget_available: boolean;
+  license_note: string;
+  message: string;
+}
+
+export interface SafetyGate {
+  id: string;
+  label: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface PartitionSegment {
+  label: string;
+  kind: "efi" | "windows" | "recovery" | "free_new" | "linux";
+  size_gb: number;
+  percent: number;
+  locked: boolean;
+}
+
+export interface DiskLayoutReport {
+  dry_run: boolean;
+  disk_name: string;
+  total_gb: number;
+  resizable_drive: string;
+  current_drive_gb: number;
+  min_drive_gb: number;
+  max_shrinkable_gb: number;
+  recommended_linux_gb: number;
+  gates_passed: boolean;
+  gates: SafetyGate[];
+  current_segments: PartitionSegment[];
+  summary: string;
+}
+
+export interface ShrinkPreviewPlan {
+  dry_run: boolean;
+  target_shrink_gb: number;
+  windows_after_gb: number;
+  before_segments: PartitionSegment[];
+  after_segments: PartitionSegment[];
+  gates_passed: boolean;
+  gates: SafetyGate[];
+  can_apply: boolean;
+  message: string;
+}

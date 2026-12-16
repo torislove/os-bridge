@@ -213,6 +213,36 @@ pub fn scan_os_entries(config: &BridgeConfig) -> Vec<DiscoveredEntry> {
         scan_dynamic_efi_dirs(handle, &mut results);
     }
 
+    // 4. Detect external bootable USB pendrives (`\EFI\BOOT\BOOTX64.EFI` on other handles)
+    let own_dev = boot::open_protocol_exclusive::<uefi::proto::loaded_image::LoadedImage>(
+        boot::image_handle(),
+    )
+    .ok()
+    .and_then(|li| li.device());
+    for &handle in &handles {
+        if Some(handle) == own_dev {
+            continue;
+        }
+        let has_known = results.iter().any(|r| r.fs_handle == handle);
+        if !has_known && file_exists_nonempty(handle, r"\EFI\BOOT\BOOTX64.EFI") {
+            push_unique(
+                &mut results,
+                DiscoveredEntry {
+                    entry: OsEntry {
+                        id: "usb-boot".to_string(),
+                        name: "Bootable USB Installer".to_string(),
+                        efi_path: r"\EFI\BOOT\BOOTX64.EFI".to_string(),
+                        icon: "usb".to_string(),
+                        os_family: "usb".to_string(),
+                        swap_uuid: None,
+                        uefi_boot_id: None,
+                    },
+                    fs_handle: handle,
+                },
+            );
+        }
+    }
+
     results
 }
 

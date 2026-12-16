@@ -3,23 +3,29 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowRight,
+  Bluetooth,
   CheckCircle2,
+  Keyboard,
   Layers,
   PauseCircle,
   Play,
   Power,
   RotateCcw,
+  Usb,
+  Wifi,
   Wrench,
   X,
 } from "lucide-react";
 import { ExplainerModal } from "./components/ExplainerModal";
 import { OsIcon3D } from "./components/OsIcon3D";
+import { OsInstallerModal } from "./components/OsInstallerModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { SupportModal } from "./components/SupportModal";
 import { TitleBar } from "./components/TitleBar";
 import { TrayPopover } from "./components/TrayPopover";
 import { DONATION_CONFIG } from "./config/donations";
 import {
+  bootFromUsbNext,
   checkUpdates,
   clearHibernatedFlag,
   deactivateOsBridge,
@@ -29,6 +35,7 @@ import {
   getOsManagerState,
   getSwitcherOverview,
   getWifiReport,
+  inspectUsbDrives,
   installEfi,
   isTauriRuntime,
   prepareUsbInstaller,
@@ -56,6 +63,7 @@ import type {
   SwitcherOverview,
   SwitchMode,
   UpdateCheckReport,
+  UsbInspectionReport,
   WifiSyncReport,
 } from "./types/bridge";
 
@@ -77,11 +85,13 @@ function MacOsStyleSwitcher() {
   const [wifiReport, setWifiReport] = useState<WifiSyncReport | null>(null);
   const [updateReport, setUpdateReport] = useState<UpdateCheckReport | null>(null);
   const [osManager, setOsManager] = useState<OsManagerState | null>(null);
+  const [usbReport, setUsbReport] = useState<UsbInspectionReport | null>(null);
   const [linuxAttachCmd, setLinuxAttachCmd] = useState<string>("");
   const [selectedId, setSelectedId] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [explainerOpen, setExplainerOpen] = useState(false);
+  const [installerOpen, setInstallerOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [supportOpen, setSupportOpen] = useState(false);
   const [feedback, setFeedback] = useState<{
@@ -91,13 +101,14 @@ function MacOsStyleSwitcher() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [ov, bt, wifi, attachCmd, upd, mgr] = await Promise.all([
+      const [ov, bt, wifi, attachCmd, upd, mgr, usb] = await Promise.all([
         getSwitcherOverview(),
         getBluetoothReport(),
         getWifiReport(),
         getLinuxAttachCommand(),
         checkUpdates("github"),
         getOsManagerState(),
+        inspectUsbDrives(),
       ]);
       setOverview(ov);
       setBtReport(bt);
@@ -105,6 +116,7 @@ function MacOsStyleSwitcher() {
       setLinuxAttachCmd(attachCmd);
       setUpdateReport(upd);
       setOsManager(mgr);
+      setUsbReport(usb);
       setSelectedId((prev) => {
         const stillValid = ov.config.entries.some(
           (e) =>
@@ -327,16 +339,16 @@ function MacOsStyleSwitcher() {
     <div
       tabIndex={0}
       onKeyDown={handleKeyDown}
-      className="relative flex h-screen flex-col overflow-hidden bg-[#070B14] text-slate-100 outline-none"
+      className="macos-wallpaper relative flex h-screen flex-col overflow-hidden text-slate-100 outline-none"
     >
       {/* macOS Mesh Ambient Wallpaper Glow */}
       <div
         aria-hidden="true"
-        className="animate-ambient-drift pointer-events-none absolute -top-32 left-1/3 h-96 w-96 rounded-full bg-sky-500/12 blur-[110px]"
+        className="animate-ambient-drift pointer-events-none absolute -top-36 left-1/4 h-[440px] w-[440px] rounded-full bg-sky-500/20 blur-[125px]"
       />
       <div
         aria-hidden="true"
-        className="animate-ambient-drift pointer-events-none absolute -bottom-32 right-1/4 h-80 w-80 rounded-full bg-indigo-500/10 blur-[110px]"
+        className="animate-ambient-drift pointer-events-none absolute -bottom-36 right-1/4 h-[400px] w-[400px] rounded-full bg-violet-500/16 blur-[125px]"
       />
 
       <TitleBar
@@ -422,10 +434,10 @@ function MacOsStyleSwitcher() {
                     aria-label={`Select ${entry.name}`}
                     onClick={() => setSelectedId(entry.id)}
                     style={{ animationDelay: `${idx * 45}ms` }}
-                    className={`animate-soft-reveal group flex flex-col items-center justify-center rounded-3xl border p-5 text-center backdrop-blur-xl transition-all duration-300 ease-out focus:outline-none focus:ring-2 focus:ring-sky-400 ${
+                    className={`liquid-glass-card animate-soft-reveal group flex flex-col items-center justify-center rounded-3xl border p-5 text-center transition-all duration-300 ease-out focus:outline-none focus:ring-2 focus:ring-sky-400 ${
                       isSelected
-                        ? "-translate-y-1 border-white/25 bg-white/[0.09] shadow-2xl shadow-sky-500/15"
-                        : "border-white/[0.08] bg-white/[0.03] hover:-translate-y-0.5 hover:border-white/15 hover:bg-white/[0.06]"
+                        ? "-translate-y-1 border-white/30 bg-white/[0.11] shadow-2xl shadow-sky-500/20"
+                        : "border-white/[0.12] hover:-translate-y-0.5 hover:border-white/25"
                     }`}
                   >
                     <OsIcon3D
@@ -460,9 +472,9 @@ function MacOsStyleSwitcher() {
               })}
             </section>
 
-            {/* macOS Frosted Glass Action Pill Bar */}
+            {/* macOS Liquid Glass Action Pill Bar */}
             {selectedEntry && (
-              <section className="animate-soft-reveal rounded-3xl border border-white/[0.1] bg-white/[0.04] p-4 backdrop-blur-2xl">
+              <section className="liquid-glass animate-soft-reveal rounded-3xl border border-white/[0.14] p-4">
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-sm font-semibold text-white">
@@ -531,6 +543,119 @@ function MacOsStyleSwitcher() {
                   </div>
                 </div>
               </section>
+            )}
+
+            {/* Live Wi-Fi, Bluetooth, Peripherals & USB Liquid Glass Strip */}
+            <section
+              aria-label="Hardware and USB readiness"
+              className="grid grid-cols-2 gap-2.5 sm:grid-cols-4"
+            >
+              <button
+                type="button"
+                onClick={handleSyncWifi}
+                title="Click to sync Wi-Fi profiles across Windows & Linux"
+                className="liquid-glass-pill group flex items-center gap-2.5 rounded-2xl border border-white/15 px-3 py-2 text-left transition hover:border-sky-400/50"
+              >
+                <div className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-sky-500/20 text-sky-300">
+                  <Wifi className="h-3.5 w-3.5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-white">Wi-Fi</div>
+                  <div className="truncate text-[10px] text-slate-300">
+                    {wifiReport
+                      ? `${wifiReport.profiles.filter((p) => p.synced).length}/${wifiReport.profiles.length} Synced`
+                      : "Checking..."}
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSyncBt}
+                title="Click to sync Bluetooth keys so headphones & mice stay paired"
+                className="liquid-glass-pill group flex items-center gap-2.5 rounded-2xl border border-white/15 px-3 py-2 text-left transition hover:border-indigo-400/50"
+              >
+                <div className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-indigo-500/20 text-indigo-300">
+                  <Bluetooth className="h-3.5 w-3.5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-white">Bluetooth</div>
+                  <div className="truncate text-[10px] text-slate-300">
+                    {btReport
+                      ? `${btReport.synced_count}/${btReport.total_count} Paired`
+                      : "Checking..."}
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                title="Keyboard, Mouse, Trackpad & USB-C Docks"
+                className="liquid-glass-pill group flex items-center gap-2.5 rounded-2xl border border-white/15 px-3 py-2 text-left transition hover:border-emerald-400/50"
+              >
+                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-300">
+                  <Keyboard className="h-3.5 w-3.5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-white">Peripherals</div>
+                  <div className="truncate text-[10px] text-emerald-300">
+                    {overview.peripherals.all_ready ? "25ms Ready" : "Check Needed"}
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setInstallerOpen(true)}
+                title="Detect bootable USB pendrives, open Rufus, or safely partition disk"
+                className={`liquid-glass-pill group flex items-center gap-2.5 rounded-2xl border px-3 py-2 text-left transition ${
+                  (usbReport?.bootable_count ?? 0) > 0
+                    ? "border-emerald-400/40 hover:border-emerald-300"
+                    : "border-white/15 hover:border-sky-400/50"
+                }`}
+              >
+                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-amber-500/20 text-amber-300">
+                  <Usb className="h-3.5 w-3.5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-white">USB / Install</div>
+                  <div className="truncate text-[10px] text-slate-300">
+                    {(usbReport?.bootable_count ?? 0) > 0
+                      ? `${usbReport?.bootable_count} USB Ready`
+                      : "Rufus & Partition"}
+                  </div>
+                </div>
+              </button>
+            </section>
+
+            {/* Bootable Pendrive Quick-Boot Pill */}
+            {usbReport?.drives.find((d) => d.uefi_bootable && !d.is_preview) && (
+              <div className="liquid-glass animate-soft-reveal flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-400/35 px-4 py-2.5 text-xs">
+                <span className="text-emerald-200">
+                  Bootable Pendrive Detected:{" "}
+                  <strong className="text-white">
+                    {usbReport.drives.find((d) => d.uefi_bootable && !d.is_preview)?.detected_payload}
+                  </strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const usb = usbReport.drives.find((d) => d.uefi_bootable && !d.is_preview);
+                    if (!usb) return;
+                    try {
+                      const msg = await bootFromUsbNext(usb.id);
+                      setFeedback({ message: msg });
+                    } catch (e) {
+                      setFeedback({ message: String(e) });
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full bg-emerald-500 px-3.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+                >
+                  <Power className="h-3 w-3" />
+                  Boot Pendrive Now
+                </button>
+              </div>
             )}
 
             {/* Quiet Feedback & Dismissible Alerts */}
@@ -619,6 +744,15 @@ function MacOsStyleSwitcher() {
       <ExplainerModal
         open={explainerOpen}
         onClose={() => setExplainerOpen(false)}
+        onOpenInstaller={() => setInstallerOpen(true)}
+      />
+
+      <OsInstallerModal
+        open={installerOpen}
+        onClose={() => {
+          setInstallerOpen(false);
+          void refreshAll();
+        }}
       />
 
       {overview && (
@@ -636,6 +770,10 @@ function MacOsStyleSwitcher() {
           currentOs={overview.current_os}
           updateReport={updateReport}
           osManager={osManager}
+          onOpenInstaller={() => {
+            setSettingsOpen(false);
+            setInstallerOpen(true);
+          }}
           onSaveConfig={handleSaveConfig}
           onUpsertEntry={handleUpsertEntry}
           onFixGuard={handleFixNotice}

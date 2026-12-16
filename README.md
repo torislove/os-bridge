@@ -1,125 +1,119 @@
-# OS-Bridge
+# OS-Bridge — macOS-Style Multi-OS Switcher, UEFI Picker & Installer Hub
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![UEFI Target](https://img.shields.io/badge/UEFI-x86__64--unknown--uefi-0ea5e9.svg)](#module-1-uefi-bridge)
-[![Tauri v2](https://img.shields.io/badge/Companion-Tauri%20v2-24C8DB.svg)](#module-2-companion-app)
+> **Crafted with ❤️ from India by [Kadiyala Manoj](https://github.com/torislove/os-bridge) • 📞 +91 9346793364**  
+> **Open-Source (MIT License)** — Built for **Windows 11/10**, **Ubuntu**, **CachyOS**, **Arch**, **Fedora**, **Debian**, **Linux Mint**, and **Bootable USBs**.
 
-**OS-Bridge** is a 100% free, open-source (MIT) Windows + Linux dual-boot UEFI switcher and cross-platform companion application designed for fast, safe **mid-session OS switching** without closing your work.
-
----
-
-## Features
-
-- **Bare-Metal UEFI Switcher (`uefi-bridge`):**
-  - Written in `#![no_std]` Rust (`uefi = "0.42"`, `embedded-graphics`) targeting `x86_64-unknown-uefi`.
-  - Reads `\EFI\OSBridge\bridge.json` on boot; if `next_boot` is set, clears it, saves `bridge.json`, and immediately chainloads the target OS.
-  - Scans all FAT32 EFI System Partitions for Windows (`\EFI\Microsoft\Boot\bootmgfw.efi`) and Linux (`\EFI\limine\BOOTX64.EFI`, `\EFI\cachyos\grubx64.efi`, `\EFI\systemd\systemd-bootx64.efi`), deduplicating broken/duplicate entries.
-  - Renders a native-resolution dark GOP UI (up to `2560x1440`) with OS cards, countdown timer (`-1` = wait indefinitely), **"HIBERNATED"** status badges, keyboard (`UP`/`DOWN`/`LEFT`/`RIGHT`/`ENTER`/`ESC` to reboot to BIOS), and mouse pointer support.
-- **Cross-Platform Desktop & Tray App (`companion-app`):**
-  - Built with **Tauri v2** (Rust backend + React/TypeScript/Tailwind CSS frontend) for Windows and Linux.
-  - **Mid-Session OS Switcher:** One-click switch that marks the leaving OS in `hibernated_os`, sets `next_boot`, and hibernates (`HibernateMode=reboot` on Linux; `powercfg /h on`, `HiberbootEnabled = 0`, 3s ACPI RTC wake timer + hibernate on Windows).
-  - **Safety Guards:**
-    1. **One-Click UTC Clock Fix** (`RealTimeIsUniversal = 1` on Windows / `LocalRTC=no` on Linux).
-    2. **UEFI BootOrder Self-Healer** (`efibootmgr` / `bcdedit` check & restore).
-    3. **Hibernated NTFS Drive Lockout** (warns & blocks unsafe RW NTFS mounts on Linux while Windows is hibernated).
-    4. **Linux Swap & Secure Boot Preflight** (verifies active swap `>=` RAM before enabling hibernation).
-  - **Visual Theme Editor:** Live-preview editor for `default_os`, `timeout_seconds`, background/accent hex colors, and UI scale.
-- **Shared `no_std` Schema (`shared/`):**
-  - Canonical `BridgeConfig` struct shared by both `uefi-bridge` and `companion-app`.
+OS-Bridge replaces fragile dual-boot menus and confusing BIOS keys (`F12` / `DEL`) with a **2560×1440 macOS-inspired Liquid Glass startup picker**, a **cross-platform Tauri v2 desktop & tray app**, **keep-apps-open switching**, **automatic Wi-Fi & Bluetooth pairing sync**, **Rufus & bootable USB detection**, and a **7-gate non-destructive auto-partitioner**.
 
 ---
 
-## Monorepo Architecture
+## ✨ Why OS-Bridge vs. Existing Tools?
 
-```text
-os-bridge/
-├── AGENTS.md                  # Architecture invariants & bridge.json schema
-├── Cargo.toml                 # Workspace for `shared` & `uefi-bridge`
-├── shared/                    # `no_std` config crate (`os-bridge-shared`)
-├── uefi-bridge/               # Bare-metal `x86_64-unknown-uefi` bootloader
-├── companion-app/             # Tauri v2 desktop + system-tray app
-├── scripts/
-│   ├── run-vm.ps1             # Safe QEMU + OVMF test harness (Windows)
-│   └── run-vm.sh              # Safe QEMU + OVMF test harness (Linux/macOS)
-└── .github/FUNDING.yml        # GitHub Sponsor & gift links
+| Feature / Capability | **OS-Bridge (MIT)** | rEFInd | Clover | EasyUEFI | Grub2Win | Rufus / Ventoy |
+|---|---|---|---|---|---|---|
+| **Bare-Metal 2560×1440 Squircle UEFI Menu** | ✅ | ✅ | ✅ | ❌ | ❌ (Text/Legacy) | ❌ |
+| **Desktop & Tray Companion App (Win + Linux)** | ✅ Liquid Glass | ❌ | ❌ | ⚠️ Win NVRAM only | ⚠️ Win only | ⚠️ Flasher only |
+| **Switch & Keep Apps Open (Hibernate Vault)** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **Bootable Pendrive Detection + 1-Click USB Reboot** | ✅ | ⚠️ Boot only | ⚠️ Boot only | ❌ | ❌ | ❌ |
+| **Rufus Bridge + 7-Gate Safe Auto-Partitioning** | ✅ | ❌ | ❌ | ❌ | ❌ | ⚠️ Flash only |
+| **Wi-Fi (`D3cold` Fix) & Bluetooth Key Sync** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **1-Click Safe Pause / Deactivate (Keep Settings)** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **Reversible Stage-1 OS Quarantine & Uninstall** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+
+---
+
+## 🧠 How OS-Bridge Works (Plain-English Architecture)
+
+```mermaid
+flowchart LR
+  P["Power On / Restart"] --> U["uefi-bridge.efi (2560×1440 Squircle Picker)"]
+  U -->|"Zero Windows RAM"| L["Ubuntu / CachyOS / Fedora"]
+  U --> W["Windows 11 / 10"]
+  U -->|"Auto-Detected External Stick"| USB["Bootable USB Installer"]
+  W <-->|"Keep Apps Open (Hibernate + NTFS Lock) or Clean BootNext"| L
 ```
 
+### 1. Boot Linux Directly OR Keep Windows Apps Open
+- **At Power-On:** OS-Bridge appears automatically with clean squircle icons, keyboard arrows (`25ms` fast polling), and mouse/touch support. Picking Linux boots directly using **0 MB of Windows RAM**.
+- **Mid-Session ("Keep Apps Open"):** Click **Switch & Keep Apps Open** to freeze your current OS RAM safely to disk (`powercfg /h` + RTC wake on Windows, `HibernateMode=reboot` on Linux) and wake directly inside the other OS. OS-Bridge locks Windows NTFS drives on Linux whenever Windows is paused so shared files can never corrupt.
+
+### 2. Rufus Integration, Bootable Pendrive Detection & 1-Click USB Reboot
+- **Bootable Pendrive Detector (`usb_detector.rs`):** Plug in any USB pendrive and OS-Bridge safely inspects it read-only (`\EFI\BOOT\BOOTX64.EFI`, **Ventoy** `.iso` files, Windows `install.wim`/`esd`, Ubuntu `casper`, Arch/CachyOS, Fedora), warns if a drive is legacy MBR-only, and offers **1-Click Boot Pendrive Next** (`BootNext`)—no more mashing `F12` at startup!
+- **Rufus Bridge (`rufus_bridge.rs`):** Respects Rufus's **GPLv3** license alongside OS-Bridge's **MIT** license by launching official portable `rufus.exe` out-of-process pre-filled with your `.iso` (`--iso ... --filesystem FAT32 --gui`), and automatically copies OS-Bridge's `OSBridge/attach-linux.sh` + Wi-Fi/BT keys onto your USB.
+
+### 3. Safe Non-Destructive Auto-Partitioning (`partition.rs`)
+Every resize passes **7 Mandatory Safety Gates** and renders an interactive **Before / After Storage Bar** before touching your disk:
+1. AC charger plugged in (or battery ≥ 30%)
+2. Primary NVMe/SSD SMART status `Healthy`
+3. BitLocker / encryption preflight check
+4. Hard-locked protection on **EFI (ESP)**, **MSR**, and **Recovery** partitions
+5. Kernel movable-file check (`Get-PartitionSupportedSize`)
+6. Minimum free headroom enforced on Windows `C:` (≥ 25 GB or 20%)
+7. Non-destructive online `Resize-Partition` leaving clean unallocated space + typed `SHRINK SAFELY` confirmation
+
+### 4. Automatic Wi-Fi, Bluetooth, Peripherals & Self-Healing
+- **Wi-Fi (`wifi.rs`):** Fixes the infamous Windows Fast Startup (`HiberbootEnabled=1`) bug that leaves Wi-Fi cards stuck in `D3cold` ("No Wi-Fi Adapter Found" in Linux) and syncs saved Wi-Fi profiles.
+- **Bluetooth (`bluetooth.rs`):** Bidirectional `BTHPORT` ↔ BlueZ link-key sync so headphones, mice, and controllers stay paired across OSes without re-pairing.
+- **Peripherals (`peripherals.rs`):** Parallel `<50ms` check across Wi-Fi, Bluetooth, wired/wireless keyboards, mice/trackpads, and USB-C displays.
+- **UTC Clock & BootOrder Healer (`guards.rs`):** One-click `RealTimeIsUniversal = 1` clock sync + auto-repair if Windows Update overrides `BootOrder`.
+
+### 5. Zero-Irritation Pause & Zero-Data-Loss Updates
+- **1-Click Safe Deactivate (`efi_setup.rs`):** Restores your original stock bootloader anytime while preserving 100% of your `bridge.json`, Wi-Fi/BT keys, and OS entries. Reactivate in 1 click.
+- **Stage-1 Reversible Quarantine (`os_manager.rs`):** Safely hides an unused OS bootloader before permanent removal is ever allowed.
+- **A/B Atomic Updates (`updater.rs`):** Update via **GitHub Releases** or offline **USB Pendrive** with SHA-256 verification and automatic rollback if a boot fails.
+
 ---
 
-## Safe Testing in QEMU + OVMF (Never Touches Host EFI)
+## 📁 Monorepo Structure
 
-> [!WARNING]
-> Never test experimental UEFI binaries or registry mutations directly on your host EFI System Partition. Always use the isolated QEMU/OVMF test harness or Dry-Run mode first.
+| Path | Purpose |
+|---|---|
+| [`shared/`](shared/src/lib.rs) | `no_std` Rust crate defining `BridgeConfig` (`bridge.json` single source of truth) |
+| [`uefi-bridge/`](uefi-bridge/src/main.rs) | Bare-metal `x86_64-unknown-uefi` bootloader/picker (`uefi = "0.42"`, `embedded-graphics`) |
+| [`companion-app/`](companion-app/src/App.tsx) | Tauri v2 + React + TypeScript + Liquid Glass UI desktop & system tray app |
+| [`scripts/`](scripts/) | `run-vm.ps1` / `run-vm.sh` (QEMU+OVMF harness), `attach-linux.sh`, `sign-uefi.sh` |
+| [`AGENTS.md`](AGENTS.md) | Architectural contracts, schema guarantees, and host safety rules |
 
-### 1. Build & Test `shared` + `uefi-bridge`
+---
+
+## 🛠️ Build & Virtual QEMU/OVMF Verification
+
+> **Safety Note:** During development (`debug_assertions` or tests), OS-Bridge runs in `Dry-Run` isolation (`OS_BRIDGE_DRY_RUN=1`) and never mutates the host's real EFI partition, disk partitions, or Windows Registry.
 
 ```powershell
-rustup target add x86_64-unknown-uefi
+# 1. Shared schema unit tests
 cargo test -p os-bridge-shared
+
+# 2. Bare-metal UEFI binary
 cargo build --package uefi-bridge --target x86_64-unknown-uefi
-```
 
-### 2. Boot the Virtual FAT32 ESP in QEMU + OVMF
+# 3. Prepare isolated virtual FAT32 ESP & boot in QEMU + OVMF
+powershell -ExecutionPolicy Bypass -File .\scripts\run-vm.ps1 -BuildOnly
 
-On Windows (PowerShell):
+# 4. Companion App backend tests & checks
+cd companion-app\src-tauri
+cargo test
+cargo check --all-targets
 
-```powershell
-.\scripts\run-vm.ps1
-```
-
-On Linux / macOS:
-
-```bash
-./scripts/run-vm.sh
-```
-
-Use `-BuildOnly` (PowerShell) or `--build-only` (Bash) to prepare `target/vm-esp` without launching QEMU.
-
-### 3. Run `companion-app` in Safe Dry-Run Mode
-
-Debug builds default to **Dry-Run Sandbox Mode** (writing to a temporary sandbox `bridge.json` and leaving your host EFI partition & Windows Registry untouched):
-
-```bash
-cd companion-app
+# 5. Frontend TypeScript + Vite build & launch desktop app
+cd ..
 npm install
+npm run build
 npm run tauri dev
 ```
 
----
-
-## How to Attach Any Linux Distro
-
-OS-Bridge works with **Ubuntu, Arch, CachyOS, Fedora, Debian, openSUSE, EndeavourOS, Pop!_OS, Manjaro, NixOS**, and any UEFI Linux distro:
-
-1. Boot into your Linux distribution.
-2. Run the universal attach script once:
-   ```bash
-   sudo bash ./scripts/attach-linux.sh
-   ```
-   This enables `HibernateMode=reboot`, installs the hibernated Windows NTFS drive-protection `udev` rule, and enables `os-bridge-sync.service` to keep state synced automatically in the background.
-
-## Secure Boot CA 2023 & BitLocker Readiness
-
-- **UEFI `BootNext`:** OS-Bridge uses firmware `BootNext` / `{fwbootmgr} bootsequence` alongside `bridge.json` so BitLocker TPM PCRs and Windows UEFI CA 2023 Secure Boot remain intact.
-- **Signing `uefi-bridge.efi` for Secure Boot:** Run `./scripts/sign-uefi.sh` to generate a local Machine Owner Key (MOK) and sign `uefi-bridge.efi` for `shimx64.efi`.
+On Linux after dual-booting, attach your OS in 30 seconds:
+```bash
+curl -fsSL https://raw.githubusercontent.com/torislove/os-bridge/main/scripts/attach-linux.sh | sudo bash
+```
 
 ---
 
-## Safety Warnings
+## 💖 Developer & Support / Sponsor
 
-- **Never mount Windows NTFS drives read-write from Linux** while `windows` is listed in `hibernated_os`—doing so can corrupt the hibernated Windows filesystem (`hiberfil.sys` mismatch). OS-Bridge includes a Linux guard to detect and block this.
-- **Disable Windows Fast Startup (`HiberbootEnabled = 0`)** when dual-booting; OS-Bridge's switcher handles this automatically.
-- **Linux Hibernation requires Swap `>=` RAM.** Use the built-in **Linux Swap & Secure Boot Preflight** guard before mid-session switching from Linux.
+OS-Bridge is **100% free and open source (MIT)**.  
+**Made with ❤️ from India by Kadiyala Manoj** — Mobile / WhatsApp: **`9346793364`**
 
----
-
-## Support / Sponsor
-
-OS-Bridge is 100% free and MIT open source — **Made with ❤️ from India** by **Kadiyala Manoj** (Mobile: `9346793364`).
-
-If you find it useful, you can support ongoing development here (configurable in `.github/FUNDING.yml` and `companion-app/src/config/donations.ts`):
-
-- **GitHub Sponsors:** `https://github.com/sponsors/YOUR_USERNAME`
-- **Buy Me a Coffee / Ko-fi:** `https://buymeacoffee.com/YOUR_USERNAME` · `https://ko-fi.com/YOUR_USERNAME`
-- **UPI / Razorpay (India):** `9346793364@upi` · `https://razorpay.me/@YOUR_HANDLE`
-- **PayPal:** `https://paypal.me/YOUR_USERNAME`
+- **UPI (India):** `9346793364@upi`
+- **GitHub Repository:** https://github.com/torislove/os-bridge
+- **Buy Me a Coffee / Ko-fi / PayPal / Razorpay:** Configurable cleanly in [`donations.ts`](companion-app/src/config/donations.ts) & [`.github/FUNDING.yml`](.github/FUNDING.yml).
