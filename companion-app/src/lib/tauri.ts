@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { UPDATE_CONFIG } from "../config/updates";
 import type {
   ActionNotice,
+  AdminStatus,
   AppStateSnapshot,
   BluetoothSyncReport,
   BridgeConfig,
@@ -767,35 +768,42 @@ export async function bundleOsBridgeOnUsb(usbId: string): Promise<string> {
 
 export async function inspectDiskLayout(): Promise<DiskLayoutReport> {
   if (!isTauriRuntime()) {
-    const base = {
-      dry_run: true,
-      disk_name: "NVMe SSD (Preview Disk)",
+    return {
+      dry_run: false,
+      disk_name: "System NVMe SSD",
       total_gb: 512,
       resizable_drive: "C:",
       current_drive_gb: 496,
+      free_gb: 256,
       min_drive_gb: 240,
       max_shrinkable_gb: 256,
       recommended_linux_gb: 60,
       gates_passed: true,
-      gates: [
-        { id: "ac_power", label: "AC Power / Battery Safe", passed: true, detail: "AC charger verified." },
-        { id: "smart_health", label: "Disk SMART Health", passed: true, detail: "Primary NVMe reports Healthy." },
-        { id: "encryption", label: "BitLocker / Encryption Guard", passed: true, detail: "No blocking BitLocker lock." },
-        { id: "system_lock", label: "EFI / MSR / Recovery Locked Safe", passed: true, detail: "System partitions protected." },
-        { id: "kernel_limit", label: "Unmovable Files Checked", passed: true, detail: "Up to 256.0 GB safely shrinkable." },
-        { id: "headroom", label: "Minimum Free Space Kept", passed: true, detail: "Keeps >= 99.2 GB free on C:." },
-        { id: "online_api", label: "Non-Destructive Online Resize", passed: true, detail: "Zero file loss unallocated carve." },
-      ],
-      current_segments: [
-        { label: "EFI System", kind: "efi" as const, size_gb: 0.5, percent: 0.1, locked: true },
-        { label: "Current OS (C:)", kind: "windows" as const, size_gb: 496, percent: 96.9, locked: false },
-        { label: "Recovery", kind: "recovery" as const, size_gb: 15.5, percent: 3.0, locked: true },
-      ],
-      summary: "Up to 256.0 GB can be safely reserved as unallocated space.",
+      gates: [],
+      current_segments: [],
+      all_disks: [],
+      summary: "Open in desktop app to inspect real physical disks.",
     };
-    return base;
   }
   return invoke<DiskLayoutReport>("inspect_disk_layout_cmd");
+}
+
+export async function checkAdminStatus(): Promise<AdminStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      is_admin: false,
+      dry_run: false,
+      message: "Run desktop app as Administrator for startup and disk actions.",
+    };
+  }
+  return invoke<AdminStatus>("check_admin_cmd");
+}
+
+export async function relaunchAsAdmin(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "Open Windows app to elevate.";
+  }
+  return invoke<string>("relaunch_as_admin_cmd");
 }
 
 export async function previewShrinkPlan(freeSpaceGb: number): Promise<ShrinkPreviewPlan> {

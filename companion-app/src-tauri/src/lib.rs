@@ -1,3 +1,4 @@
+mod admin;
 mod bluetooth;
 mod bootnext;
 mod cmd_exec;
@@ -16,6 +17,7 @@ mod updater;
 mod usb_detector;
 mod wifi;
 
+use admin::{check_admin_status, relaunch_as_admin, AdminStatus};
 use bluetooth::{inspect_bluetooth_keys, sync_bluetooth_keys, BluetoothSyncReport};
 use connectivity::{
     connect_bluetooth_device, connect_wifi_network, inspect_live_connectivity,
@@ -118,6 +120,16 @@ async fn get_peripherals_report_cmd() -> Result<PeripheralsReport, String> {
 #[tauri::command]
 async fn get_connectivity_state_cmd() -> Result<LiveConnectivityState, String> {
     run_bg(inspect_live_connectivity).await
+}
+
+#[tauri::command]
+async fn check_admin_cmd() -> Result<AdminStatus, String> {
+    run_bg(check_admin_status).await
+}
+
+#[tauri::command]
+async fn relaunch_as_admin_cmd() -> Result<String, String> {
+    run_bg_res(relaunch_as_admin).await
 }
 
 #[tauri::command]
@@ -614,6 +626,8 @@ pub fn run() {
             dismiss_notice_cmd,
             get_peripherals_report_cmd,
             get_connectivity_state_cmd,
+            check_admin_cmd,
+            relaunch_as_admin_cmd,
             connect_wifi_cmd,
             connect_bluetooth_cmd,
             get_app_state,

@@ -134,15 +134,16 @@ pub fn install_rufus_via_winget() -> Result<String, String> {
     }
 }
 
-/// Copies OS-Bridge's auto-attach helper + synced Wi-Fi/BT manifests onto a verified removable USB pendrive.
+/// Copies OS-Bridge (`uefi-bridge.efi`, `attach-linux.sh`, Wi-Fi/BT configs & plain-English guide)
+/// onto an attached removable USB pendrive so OS-Bridge travels with the installer.
 pub fn bundle_os_bridge_on_usb(usb_id: &str) -> Result<String, String> {
     let report = inspect_usb_drives();
     let drive = report
         .drives
         .iter()
-        .find(|d| d.id.eq_ignore_ascii_case(usb_id))
+        .find(|d| d.id.eq_ignore_ascii_case(usb_id) || d.partitions_summary.contains(usb_id))
         .ok_or_else(|| {
-            "Safety block: Target must be a verified removable USB pendrive.".to_string()
+            "Safety block: Target must be an attached removable USB pendrive.".to_string()
         })?;
 
     let target_dir = if is_dry_run() && drive.is_preview {
@@ -164,13 +165,27 @@ pub fn bundle_os_bridge_on_usb(usb_id: &str) -> Result<String, String> {
     fs::write(target_dir.join("attach-linux.sh"), ATTACH_SCRIPT_EMBEDDED)
         .map_err(|e| format!("Failed writing attach-linux.sh: {e}"))?;
 
-    fs::write(
-        target_dir.join("README-USB-ATTACH.txt"),
-        "After installing Linux from this pendrive, run `sudo bash attach-linux.sh` (or open OS-Bridge) to connect it with Wi-Fi & Bluetooth ready.\n",
-    )
-    .map_err(|e| format!("Failed writing README: {e}"))?;
+    let mut copied_efi = false;
+    if let Some(efi_src) = locate_uefi_bridge_binary() {
+        if fs::copy(&efi_src, target_dir.join("uefi-bridge.efi")).is_ok() {
+            copied_efi = true;
+        }
+    }
 
-    // Copy Wi-Fi/BT sync bundles from ESP if present
+    fs::write(
+        target_dir.join("HOW-TO-INSTALL-GUIDE.txt"),
+        "OS-Bridge Portable Kit (Crafted by Kadiyala Manoj • Made with ❤️ from India)\n\
+         ======================================================================\n\n\
+         1. Boot your PC from this USB Pendrive (use 'Boot Pendrive Next' inside OS-Bridge).\n\
+         2. During Linux Setup (Ubuntu / CachyOS / Fedora), choose 'Install alongside Windows Boot Manager'\n\
+            or pick the free unallocated SSD space you carved in OS-Bridge.\n\
+         3. Right after your new OS finishes booting, open this USB folder ('OSBridge') and run:\n\
+               sudo bash attach-linux.sh\n\
+            This installs uefi-bridge.efi as your PC startup menu & syncs Wi-Fi + Bluetooth automatically!\n",
+    )
+    .map_err(|e| format!("Failed writing HOW-TO-INSTALL-GUIDE.txt: {e}"))?;
+
+    // Copy Wi-Fi/BT sync bundles from ESP/cache if present
     with_esp_root(|esp_root| {
         let osb_esp = esp_root.join("EFI").join("OSBridge");
         for fname in ["wifi-profiles.json", "bt-keys.json", "bridge.json"] {
@@ -182,10 +197,41 @@ pub fn bundle_os_bridge_on_usb(usb_id: &str) -> Result<String, String> {
     });
 
     Ok(format!(
-        "Bundled OS-Bridge auto-attach files cleanly onto '{}' ({})! Your new Linux OS will connect with 1 command after setup.",
+        "Done! Copied OS-Bridge onto '{}' ({}) — includes attach-linux.sh, HOW-TO-INSTALL-GUIDE.txt{}.",
         drive.id,
-        target_dir.display()
+        target_dir.display(),
+        if copied_efi { ", and uefi-bridge.efi" } else { "" }
     ))
+}
+
+fn locate_uefi_bridge_binary() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("uefi-bridge.efi"));
+            candidates.push(dir.join("resources").join("uefi-bridge.efi"));
+        }
+    }
+    if let Some(repo_root) = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+    {
+        candidates.push(
+            repo_root
+                .join("target")
+                .join("x86_64-unknown-uefi")
+                .join("release")
+                .join("uefi-bridge.efi"),
+        );
+        candidates.push(
+            repo_root
+                .join("target")
+                .join("x86_64-unknown-uefi")
+                .join("debug")
+                .join("uefi-bridge.efi"),
+        );
+    }
+    candidates.into_iter().find(|p| p.exists())
 }
 
 fn find_rufus_executable() -> Option<String> {

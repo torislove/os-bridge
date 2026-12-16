@@ -5,12 +5,16 @@ import {
   ArrowRight,
   Bluetooth,
   CheckCircle2,
+  HardDrive,
   Keyboard,
   Layers,
   PauseCircle,
   Play,
   Power,
+  RefreshCw,
   RotateCcw,
+  ShieldCheck,
+  Sparkles,
   Usb,
   Wifi,
   Wrench,
@@ -30,6 +34,8 @@ import { TrayPopover } from "./components/TrayPopover";
 import { DONATION_CONFIG } from "./config/donations";
 import {
   bootFromUsbNext,
+  bundleOsBridgeOnUsb,
+  checkAdminStatus,
   checkUpdates,
   clearHibernatedFlag,
   deactivateOsBridge,
@@ -40,6 +46,7 @@ import {
   getOsManagerState,
   getSwitcherOverview,
   getWifiReport,
+  inspectDiskLayout,
   inspectUsbDrives,
   installEfi,
   isTauriRuntime,
@@ -48,12 +55,12 @@ import {
   quarantineOs,
   reactivateOsBridge,
   rebootToBios,
+  relaunchAsAdmin,
   restoreQuarantinedOs,
   rollbackUpdate,
   runGuardFix,
   saveBridgeConfig,
   setWifiSyncEnabled,
-  simulateBootInto,
   stageAbUpdate,
   switchOs,
   syncBluetoothKeys,
@@ -61,8 +68,10 @@ import {
   upsertOsEntry,
 } from "./lib/tauri";
 import type {
+  AdminStatus,
   BluetoothSyncReport,
   BridgeConfig,
+  DiskLayoutReport,
   LiveConnectivityState,
   OsEntry,
   OsManagerState,
@@ -72,6 +81,8 @@ import type {
   UsbInspectionReport,
   WifiSyncReport,
 } from "./types/bridge";
+
+type MainTab = "switch" | "pendrive" | "startup";
 
 export function App() {
   const isTrayPopover =
@@ -86,7 +97,10 @@ export function App() {
 }
 
 function MacOsStyleSwitcher() {
+  const [mainTab, setMainTab] = useState<MainTab>("switch");
   const [overview, setOverview] = useState<SwitcherOverview | null>(null);
+  const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
+  const [diskLayout, setDiskLayout] = useState<DiskLayoutReport | null>(null);
   const [btReport, setBtReport] = useState<BluetoothSyncReport | null>(null);
   const [wifiReport, setWifiReport] = useState<WifiSyncReport | null>(null);
   const [updateReport, setUpdateReport] = useState<UpdateCheckReport | null>(null);
@@ -104,14 +118,10 @@ function MacOsStyleSwitcher() {
   const [ccTab, setCcTab] = useState<ControlCenterTab>("wifi");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [supportOpen, setSupportOpen] = useState(false);
-  const [feedback, setFeedback] = useState<{
-    message: string;
-    targetOs?: string;
-  } | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
 
   const refreshAll = useCallback(async () => {
     try {
-      // Phase 1: Immediately load core OS list without waiting on wireless/USB scans
       const ov = await getSwitcherOverview();
       setOverview(ov);
       setSelectedId((prev) => {
@@ -123,18 +133,19 @@ function MacOsStyleSwitcher() {
         return stillValid ? prev : ov.default_target_os;
       });
 
-      // Phase 2: Stream wireless, Bluetooth, USB, and update status asynchronously
       void Promise.allSettled([
+        checkAdminStatus().then(setAdminStatus),
+        inspectDiskLayout().then(setDiskLayout),
+        inspectUsbDrives().then(setUsbReport),
+        getConnectivityState().then(setConnectivity),
         getBluetoothReport().then(setBtReport),
         getWifiReport().then(setWifiReport),
         getLinuxAttachCommand().then(setLinuxAttachCmd),
         checkUpdates("github").then(setUpdateReport),
         getOsManagerState().then(setOsManager),
-        inspectUsbDrives().then(setUsbReport),
-        getConnectivityState().then(setConnectivity),
       ]);
     } catch (err) {
-      setFeedback({ message: `Could not load system info: ${String(err)}` });
+      setFeedback(`Could not load system info: ${String(err)}`);
     }
   }, []);
 
@@ -191,7 +202,15 @@ function MacOsStyleSwitcher() {
       void toggleFullscreen();
       return;
     }
-    if (settingsOpen || supportOpen || explainerOpen || otherEntries.length === 0) {
+    if (
+      mainTab !== "switch" ||
+      settingsOpen ||
+      supportOpen ||
+      explainerOpen ||
+      installerOpen ||
+      ccOpen ||
+      otherEntries.length === 0
+    ) {
       return;
     }
     const idx = otherEntries.findIndex(
@@ -217,24 +236,28 @@ function MacOsStyleSwitcher() {
     try {
       const res = await switchOs(targetOs, mode);
       await refreshAll();
-      setFeedback({ message: res.message, targetOs: res.target_os });
+      setFeedback(res.message);
     } catch (err) {
-      setFeedback({ message: String(err) });
+      setFeedback(String(err));
     } finally {
       setBusy(false);
     }
   };
 
-  const handlePreviewBoot = async (osId: string) => {
-    await simulateBootInto(osId);
-    setFeedback(null);
-    await refreshAll();
+  const handleEnableAdmin = async () => {
+    try {
+      const msg = await relaunchAsAdmin();
+      setFeedback(msg);
+      await refreshAll();
+    } catch (err) {
+      setFeedback(String(err));
+    }
   };
 
   const handleFixNotice = async (guardId: string) => {
     const res = await runGuardFix(guardId);
     await refreshAll();
-    setFeedback({ message: res.message });
+    setFeedback(res.message);
   };
 
   const handleDismissNotice = async (noticeId: string) => {
@@ -245,61 +268,65 @@ function MacOsStyleSwitcher() {
   const handleSaveConfig = async (cfg: BridgeConfig) => {
     await saveBridgeConfig(cfg);
     await refreshAll();
-    setFeedback({ message: "Startup settings saved." });
+    setFeedback("Startup settings saved.");
   };
 
   const handleUpsertEntry = async (entry: OsEntry) => {
     await upsertOsEntry(entry);
     await refreshAll();
-    setFeedback({ message: `Added ${entry.name}.` });
   };
 
   const handleSyncBt = async () => {
-    const next = await syncBluetoothKeys();
-    setBtReport(next);
-    setFeedback({ message: next.summary });
+    const rep = await syncBluetoothKeys();
+    setBtReport(rep);
+    await refreshAll();
+    setFeedback(rep.summary);
   };
 
   const handleToggleWifiSync = async (enabled: boolean) => {
-    const next = await setWifiSyncEnabled(enabled);
-    setWifiReport(next);
+    const rep = await setWifiSyncEnabled(enabled);
+    setWifiReport(rep);
     await refreshAll();
   };
 
   const handleSyncWifi = async () => {
-    const next = await syncWifiProfiles();
-    setWifiReport(next);
-    setFeedback({ message: next.summary });
+    const rep = await syncWifiProfiles();
+    setWifiReport(rep);
+    await refreshAll();
+    setFeedback(rep.summary);
   };
 
   const handleInstallEfi = async () => {
-    await installEfi();
+    const st = await installEfi();
     await refreshAll();
-    setFeedback({ message: "Bootloader verified and backup saved." });
+    setFeedback(st.summary);
   };
 
   const handleDeactivate = async () => {
-    await deactivateOsBridge();
+    const st = await deactivateOsBridge();
     await refreshAll();
-    setFeedback({
-      message: "OS-Bridge paused cleanly. Original startup restored with zero data loss.",
-    });
+    setFeedback(st.summary);
   };
 
   const handleReactivate = async () => {
-    await reactivateOsBridge();
+    const st = await reactivateOsBridge();
     await refreshAll();
-    setFeedback({ message: "OS-Bridge reactivated with all your saved OSes & settings." });
+    setFeedback(st.summary);
   };
 
   const handleRebootBios = async () => {
-    const msg = await rebootToBios();
-    setFeedback({ message: msg });
+    try {
+      const msg = await rebootToBios();
+      setFeedback(msg);
+    } catch (err) {
+      setFeedback(String(err));
+    }
   };
 
   const handleCheckUpdates = async (channel: "github" | "usb") => {
-    const res = await checkUpdates(channel);
-    setUpdateReport(res);
+    const rep = await checkUpdates(channel);
+    setUpdateReport(rep);
+    setFeedback(rep.message);
   };
 
   const handleStageUpdate = async (
@@ -310,39 +337,39 @@ function MacOsStyleSwitcher() {
     const res = await stageAbUpdate(source, version, sha);
     setUpdateReport(res);
     await refreshAll();
-    setFeedback({ message: res.message });
+    setFeedback(res.message);
   };
 
   const handleRollbackUpdate = async () => {
     const res = await rollbackUpdate();
     setUpdateReport(res);
     await refreshAll();
-    setFeedback({ message: res.message });
+    setFeedback(res.message);
   };
 
   const handleQuarantineOs = async (osId: string) => {
     try {
       await quarantineOs(osId);
       await refreshAll();
-      setFeedback({ message: `Moved '${osId}' to safe quarantine (1-click undo available).` });
+      setFeedback(`Moved '${osId}' to reversible quarantine.`);
     } catch (err) {
-      setFeedback({ message: String(err) });
+      setFeedback(String(err));
     }
   };
 
   const handleRestoreQuarantinedOs = async (osId: string) => {
     await restoreQuarantinedOs(osId);
     await refreshAll();
-    setFeedback({ message: `Restored '${osId}' cleanly.` });
+    setFeedback(`Restored '${osId}' cleanly.`);
   };
 
   const handlePurgeQuarantinedOs = async (osId: string, confirmText: string) => {
     try {
       await purgeQuarantinedOs(osId, confirmText);
       await refreshAll();
-      setFeedback({ message: `Removed '${osId}' from EFI boot list.` });
+      setFeedback(`Removed '${osId}' from boot list.`);
     } catch (err) {
-      setFeedback({ message: String(err) });
+      setFeedback(String(err));
     }
   };
 
@@ -368,488 +395,691 @@ function MacOsStyleSwitcher() {
       <TitleBar
         issueCount={fixCount}
         deactivated={Boolean(overview?.efi_status.deactivated)}
+        isAdmin={Boolean(adminStatus?.is_admin)}
         isFullscreen={isFullscreen}
+        onEnableAdmin={() => void handleEnableAdmin()}
         onToggleFullscreen={() => void toggleFullscreen()}
         onOpenExplainer={() => setExplainerOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenSupport={() => setSupportOpen(true)}
       />
 
+      {/* Simple 3-Tab macOS Liquid Glass Bar */}
+      <div className="relative z-10 flex justify-center border-b border-white/[0.08] bg-white/[0.02] px-4 py-2.5 backdrop-blur-xl">
+        <div className="liquid-glass-pill inline-flex flex-wrap items-center gap-1 rounded-full border border-white/15 p-1">
+          <button
+            type="button"
+            onClick={() => setMainTab("switch")}
+            className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition ${
+              mainTab === "switch"
+                ? "bg-sky-500 text-slate-950 shadow"
+                : "text-slate-300 hover:text-white"
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5" />
+            1. Switch OS
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMainTab("pendrive")}
+            className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition ${
+              mainTab === "pendrive"
+                ? "bg-sky-500 text-slate-950 shadow"
+                : "text-slate-300 hover:text-white"
+            }`}
+          >
+            <Usb className="h-3.5 w-3.5" />
+            2. Pendrive &amp; Install OS
+            {(usbReport?.drives.length ?? 0) > 0 && (
+              <span className="rounded-full bg-emerald-400 px-1.5 py-0.2 text-[10px] font-bold text-slate-950">
+                {usbReport?.drives.length} USB
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMainTab("startup")}
+            className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold transition ${
+              mainTab === "startup"
+                ? "bg-sky-500 text-slate-950 shadow"
+                : "text-slate-300 hover:text-white"
+            }`}
+          >
+            <ShieldCheck className="h-3.5 w-3.5" />
+            3. Startup &amp; Fixes
+          </button>
+        </div>
+      </div>
+
       <main
-        className={`relative z-10 mx-auto flex w-full flex-1 flex-col justify-center overflow-y-auto px-6 py-5 transition-all duration-300 ${
-          isFullscreen ? "max-w-4xl" : "max-w-2xl"
+        className={`relative z-10 mx-auto flex w-full flex-1 flex-col overflow-y-auto px-6 py-5 transition-all duration-300 ${
+          isFullscreen ? "max-w-4xl" : "max-w-3xl"
         }`}
       >
         {!overview ? (
-          <div className="my-auto text-center text-sm text-slate-400">
-            Checking your operating systems...
+          <div className="my-auto text-center text-sm text-slate-300">
+            Checking your PC, SSDs &amp; pendrives...
           </div>
         ) : (
-          <div className="space-y-5">
-            {/* Paused Banner (if user deactivated OS-Bridge) */}
-            {overview.efi_status.deactivated && (
-              <div className="animate-soft-reveal flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 backdrop-blur-xl">
+          <div className="my-auto space-y-4">
+            {/* Simple Non-Admin Notice if not elevated */}
+            {adminStatus && !adminStatus.is_admin && (
+              <div className="liquid-glass flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-400/35 px-4 py-2.5 text-xs text-amber-200">
                 <span>
-                  OS-Bridge is paused (your original startup bootloader is active, and all your OSes and settings are preserved).
+                  Standard Mode: You can view SSDs, USBs, Wi-Fi &amp; Bluetooth safely. Click{" "}
+                  <strong>Enable Admin</strong> when you want to install startup menu or change disk space.
                 </span>
                 <button
                   type="button"
-                  onClick={handleReactivate}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-3.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+                  onClick={() => void handleEnableAdmin()}
+                  className="rounded-full bg-amber-400 px-3.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-amber-300"
                 >
-                  <Play className="h-3 w-3" />
-                  Reactivate
+                  Enable Admin (1 Click)
                 </button>
               </div>
             )}
 
-            {/* Active OS Header with macOS Squircle */}
-            <section className="animate-soft-reveal flex items-center gap-4">
-              <OsIcon3D
-                icon={activeEntry?.icon ?? "linux"}
-                osId={overview.current_os}
-                size={isFullscreen ? 76 : 64}
-                active
-              />
-              <div>
-                <div className="text-[11px] font-medium uppercase tracking-wider text-sky-400">
-                  Running Now
-                </div>
-                <h1 className="text-xl font-bold tracking-tight text-white sm:text-2xl">
-                  {overview.current_os_name}
-                </h1>
-                <p className="text-xs text-slate-400">
-                  Select an OS squircle below to switch—or boot straight into Linux at power-on with zero Windows RAM.
-                </p>
+            {/* Status / Action Feedback Banner */}
+            {feedback && (
+              <div className="animate-soft-reveal flex items-center justify-between gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/15 px-4 py-2.5 text-xs text-emerald-100">
+                <span className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                  {feedback}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setFeedback(null)}
+                  className="rounded-full p-1 text-emerald-200 hover:bg-white/10"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </div>
-            </section>
-
-            {/* macOS Apple-Boot-Picker Squircle OS Cards */}
-            {otherEntries.length > 0 ? (
-              <section
-                aria-label="Available operating systems to switch to"
-                className={`grid gap-3.5 ${
-                  isFullscreen ? "sm:grid-cols-3" : "sm:grid-cols-2"
-                }`}
-              >
-                {otherEntries.map((entry, idx) => {
-                const isSelected = selectedEntry?.id === entry.id;
-                const isHibernated = overview.config.hibernated_os.some(
-                  (h) => h.toLowerCase() === entry.id.toLowerCase()
-                );
-                const isNextBoot =
-                  overview.config.next_boot?.toLowerCase() ===
-                  entry.id.toLowerCase();
-
-                return (
-                  <button
-                    key={entry.id}
-                    type="button"
-                    aria-pressed={isSelected}
-                    aria-label={`Select ${entry.name}`}
-                    onClick={() => setSelectedId(entry.id)}
-                    style={{ animationDelay: `${idx * 45}ms` }}
-                    className={`liquid-glass-card animate-soft-reveal group flex flex-col items-center justify-center rounded-3xl border p-5 text-center transition-all duration-300 ease-out focus:outline-none focus:ring-2 focus:ring-sky-400 ${
-                      isSelected
-                        ? "-translate-y-1 border-white/30 bg-white/[0.11] shadow-2xl shadow-sky-500/20"
-                        : "border-white/[0.12] hover:-translate-y-0.5 hover:border-white/25"
-                    }`}
-                  >
-                    <OsIcon3D
-                      icon={entry.icon}
-                      osId={entry.id}
-                      size={isFullscreen ? 104 : 88}
-                      active={isSelected}
-                    />
-
-                    <div className="mt-3.5 text-sm font-semibold tracking-tight text-white">
-                      {entry.name}
-                    </div>
-
-                    <div className="mt-1 flex items-center gap-1.5">
-                      {isHibernated ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2.5 py-0.5 text-[10px] font-medium text-amber-300">
-                          <PauseCircle className="h-3 w-3" />
-                          Apps Paused
-                        </span>
-                      ) : isNextBoot ? (
-                        <span className="rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[10px] font-medium text-emerald-300">
-                          Starting Next
-                        </span>
-                      ) : (
-                        <span className="text-[11px] text-slate-400">
-                          Ready to boot
-                        </span>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
-              </section>
-            ) : (
-              <section className="liquid-glass-card animate-soft-reveal rounded-3xl border border-white/15 p-5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="text-sm font-semibold text-white">
-                      Ready to Add Ubuntu, CachyOS, or Fedora Alongside {overview.current_os_name}
-                    </div>
-                    <p className="mt-1 text-xs text-slate-300">
-                      Only {overview.current_os_name} is installed right now. Once you install a second OS, its big squircle icon appears right here for 1-click switching!
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setInstallerInitialStep(3);
-                      setInstallerOpen(true);
-                    }}
-                    className="rounded-full bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-lg shadow-sky-500/20 hover:bg-sky-400"
-                  >
-                    Start Guided Install &amp; Partition
-                  </button>
-                </div>
-              </section>
             )}
 
-            {/* macOS Liquid Glass Action Pill Bar */}
-            {selectedEntry && (
-              <section className="liquid-glass animate-soft-reveal rounded-3xl border border-white/[0.14] p-4">
-                <div className="space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-sm font-semibold text-white">
-                      Switch to {selectedEntry.name}
-                    </div>
-                    {overview.config.hibernated_os.some(
-                      (h) => h.toLowerCase() === selectedEntry.id.toLowerCase()
-                    ) && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await clearHibernatedFlag(selectedEntry.id);
-                          await refreshAll();
-                        }}
-                        className="text-[11px] text-slate-400 underline hover:text-amber-300"
-                      >
-                        Discard paused apps
-                      </button>
-                    )}
-                  </div>
-
-                  <p className="text-xs leading-relaxed text-slate-300">
-                    {overview.can_hibernate_now
-                      ? `Keep Apps Open saves ${overview.current_os_name} and wakes into ${selectedEntry.name}—or Restart & Switch closes everything cleanly (0 MB RAM left open).`
-                      : overview.hibernate_reason}
-                  </p>
-
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    {overview.can_hibernate_now ? (
-                      <>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            handleSwitch(selectedEntry.id, "hibernate")
-                          }
-                          className="inline-flex flex-1 items-center justify-center gap-2 rounded-full bg-sky-500 px-5 py-2.5 text-sm font-semibold text-slate-950 shadow-lg shadow-sky-500/25 transition-all duration-200 hover:bg-sky-400 active:scale-[0.98] disabled:opacity-60"
-                        >
-                          <Layers className="h-4 w-4" />
-                          Switch &amp; Keep Apps Open
-                          <ArrowRight className="h-4 w-4" />
-                        </button>
-
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleSwitch(selectedEntry.id, "reboot")}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-full border border-white/15 bg-white/[0.05] px-4 py-2.5 text-xs font-medium text-white transition hover:bg-white/[0.1] disabled:opacity-60"
-                        >
-                          <Power className="h-3.5 w-3.5 text-emerald-400" />
-                          Restart (Zero RAM)
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleSwitch(selectedEntry.id, "reboot")}
-                        className="inline-flex flex-1 items-center justify-center gap-2 rounded-full bg-sky-500 px-5 py-2.5 text-sm font-semibold text-slate-950 shadow-lg shadow-sky-500/25 transition-all duration-200 hover:bg-sky-400 active:scale-[0.98] disabled:opacity-60"
-                      >
-                        <RotateCcw className="h-4 w-4" />
-                        Restart &amp; Switch to {selectedEntry.name}
-                        <ArrowRight className="h-4 w-4" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </section>
-            )}
-
-            {/* Live Wi-Fi, Bluetooth, Peripherals & USB Liquid Glass Strip */}
-            <section
-              aria-label="Hardware and USB readiness"
-              className="grid grid-cols-2 gap-2.5 sm:grid-cols-4"
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  setCcTab("wifi");
-                  setCcOpen(true);
-                }}
-                title="Connect Wi-Fi or sync saved networks across Windows & Linux"
-                className="liquid-glass-pill group flex items-center gap-2.5 rounded-2xl border border-white/15 px-3 py-2 text-left transition hover:border-sky-400/50"
-              >
-                <div className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-sky-500/20 text-sky-300">
-                  <Wifi className="h-3.5 w-3.5" />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-[11px] font-semibold text-white">Wi-Fi</div>
-                  <div className="truncate text-[10px] text-slate-300">
-                    {connectivity?.connected_ssid
-                      ? connectivity.connected_ssid
-                      : wifiReport
-                      ? `${wifiReport.profiles.length} Sync`
-                      : "Scan & Connect"}
-                  </div>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setCcTab("bluetooth");
-                  setCcOpen(true);
-                }}
-                title="Connect Bluetooth devices & sync keys across OSes"
-                className="liquid-glass-pill group flex items-center gap-2.5 rounded-2xl border border-white/15 px-3 py-2 text-left transition hover:border-indigo-400/50"
-              >
-                <div className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-indigo-500/20 text-indigo-300">
-                  <Bluetooth className="h-3.5 w-3.5" />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-[11px] font-semibold text-white">Bluetooth</div>
-                  <div className="truncate text-[10px] text-slate-300">
-                    {connectivity
-                      ? `${connectivity.bluetooth_devices.length} Devices`
-                      : btReport
-                      ? `${btReport.synced_count}/${btReport.total_count} Paired`
-                      : "Detecting..."}
-                  </div>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setCcTab("hardware");
-                  setCcOpen(true);
-                }}
-                title="View auto-detected keyboards, mice, trackpads & docks"
-                className="liquid-glass-pill group flex items-center gap-2.5 rounded-2xl border border-white/15 px-3 py-2 text-left transition hover:border-emerald-400/50"
-              >
-                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-300">
-                  <Keyboard className="h-3.5 w-3.5" />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-[11px] font-semibold text-white">Keys &amp; Mouse</div>
-                  <div className="truncate text-[10px] text-emerald-300">
-                    {(overview.peripherals.detected_devices?.length ?? 0) > 0
-                      ? `${overview.peripherals.detected_devices?.length} Auto-Detected`
-                      : overview.peripherals.all_ready
-                      ? "25ms Ready"
-                      : "Check Needed"}
-                  </div>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setInstallerInitialStep((usbReport?.drives.length ?? 0) > 0 ? 2 : 1);
-                  setInstallerOpen(true);
-                }}
-                title="Detect bootable USB pendrives, open Rufus, or safely partition disk"
-                className={`liquid-glass-pill group flex items-center gap-2.5 rounded-2xl border px-3 py-2 text-left transition ${
-                  (usbReport?.bootable_count ?? 0) > 0
-                    ? "border-emerald-400/40 hover:border-emerald-300"
-                    : "border-white/15 hover:border-sky-400/50"
-                }`}
-              >
-                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-amber-500/20 text-amber-300">
-                  <Usb className="h-3.5 w-3.5" />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-[11px] font-semibold text-white">USB / Install</div>
-                  <div className="truncate text-[10px] text-slate-300">
-                    {(usbReport?.bootable_count ?? 0) > 0
-                      ? `${usbReport?.bootable_count} USB Ready`
-                      : "Rufus & Partition"}
-                  </div>
-                </div>
-              </button>
-            </section>
-
-            {/* Attached USB Pendrive Inspector & Guided Next Steps */}
-            {usbReport && usbReport.drives.length > 0 && (
-              <section className="space-y-2.5">
-                {usbReport.drives.map((usb) => (
-                  <div
-                    key={usb.id}
-                    className="liquid-glass animate-soft-reveal rounded-3xl border border-emerald-400/35 p-4 space-y-2.5"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-white">
-                          <Usb className="h-4 w-4 text-emerald-400" />
-                          <span>{usb.guide_title}</span>
-                          {usb.uefi_bootable && (
-                            <span className="rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                              UEFI Bootable Ready ✓
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-1 text-[11px] text-sky-300">
-                          {usb.size_gb.toFixed(1)} GB • {usb.partition_style} • {usb.partitions_summary}
-                        </div>
-                      </div>
-                    </div>
-
-                    <ul className="space-y-1 text-xs text-slate-200">
-                      {usb.guide_steps.map((stepText) => (
-                        <li key={stepText} className="leading-relaxed">
-                          {stepText}
-                        </li>
-                      ))}
-                    </ul>
-
-                    {usb.legacy_warning && (
-                      <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-                        {usb.legacy_warning}
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      {usb.uefi_bootable && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            try {
-                              const msg = await bootFromUsbNext(usb.id);
-                              setFeedback({ message: msg });
-                            } catch (e) {
-                              setFeedback({ message: String(e) });
-                            }
-                          }}
-                          className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
-                        >
-                          <Power className="h-3.5 w-3.5" />
-                          Boot Pendrive Next
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setInstallerInitialStep(2);
-                          setInstallerOpen(true);
-                        }}
-                        className="rounded-full bg-sky-500/20 px-3.5 py-1.5 text-xs font-semibold text-sky-200 ring-1 ring-sky-400/35 hover:bg-sky-500/30"
-                      >
-                        Open Rufus &amp; USB Tools
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setInstallerInitialStep(3);
-                          setInstallerOpen(true);
-                        }}
-                        className="rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/15"
-                      >
-                        Auto-Partition Disk Space
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </section>
-            )}
-
-            {/* Quiet Feedback & Dismissible Alerts */}
-            {(feedback || overview.action_notices.length > 0) && (
-              <div className="space-y-2">
-                {feedback && (
-                  <div className="animate-soft-reveal flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
-                    <span className="flex items-center gap-2">
-                      <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-                      {feedback.message}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      {overview.dry_run && feedback.targetOs && (
-                        <button
-                          type="button"
-                          onClick={() => handlePreviewBoot(feedback.targetOs!)}
-                          className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-3 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
-                        >
-                          <Play className="h-3 w-3" />
-                          Preview in {feedback.targetOs}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => setFeedback(null)}
-                        aria-label="Dismiss message"
-                        className="rounded-full p-0.5 text-emerald-300/70 hover:text-white"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
+            {/* ===================== TAB 1: SWITCH OS ===================== */}
+            {mainTab === "switch" && (
+              <div className="space-y-4">
+                {overview.efi_status.deactivated && (
+                  <div className="liquid-glass flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/35 px-4 py-3 text-xs text-amber-200">
+                    <span>OS-Bridge startup menu is currently paused (Windows normal boot is active).</span>
+                    <button
+                      type="button"
+                      onClick={handleReactivate}
+                      className="inline-flex items-center gap-1 rounded-full bg-emerald-500 px-3.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+                    >
+                      <Play className="h-3 w-3" />
+                      Turn Back On
+                    </button>
                   </div>
                 )}
 
-                {overview.action_notices.map((notice) => (
-                  <div
-                    key={notice.id}
-                    className={`animate-soft-reveal flex items-center justify-between gap-3 rounded-2xl border px-4 py-2.5 text-xs ${
-                      notice.severity === "fix"
-                        ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
-                        : "border-white/10 bg-white/[0.03] text-slate-300"
-                    }`}
+                {/* Running OS + Real Primary SSD */}
+                <section className="liquid-glass flex flex-wrap items-center justify-between gap-4 rounded-3xl border border-white/15 p-4">
+                  <div className="flex items-center gap-4">
+                    <OsIcon3D
+                      icon={activeEntry?.icon ?? "windows"}
+                      osId={overview.current_os}
+                      size={60}
+                      active
+                    />
+                    <div>
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-sky-400">
+                        Running Now
+                      </div>
+                      <h1 className="text-xl font-bold text-white">
+                        {overview.current_os_name}
+                      </h1>
+                      <p className="text-xs text-slate-300">
+                        {diskLayout
+                          ? `${diskLayout.disk_name} • ${diskLayout.total_gb.toFixed(0)} GB SSD (${diskLayout.free_gb.toFixed(1)} GB free on ${diskLayout.resizable_drive})`
+                          : "Checking SSD details..."}
+                      </p>
+                    </div>
+                  </div>
+                </section>
+
+                {/* Other Installed OS Cards (or Clean Dual-Boot Starter Card) */}
+                {otherEntries.length > 0 ? (
+                  <>
+                    <section
+                      aria-label="Other operating systems installed"
+                      className={`grid gap-3.5 ${
+                        isFullscreen ? "sm:grid-cols-3" : "sm:grid-cols-2"
+                      }`}
+                    >
+                      {otherEntries.map((entry) => {
+                        const isSelected = selectedEntry?.id === entry.id;
+                        const isHibernated = overview.config.hibernated_os.some(
+                          (h) => h.toLowerCase() === entry.id.toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={entry.id}
+                            type="button"
+                            onClick={() => setSelectedId(entry.id)}
+                            className={`liquid-glass-card group flex flex-col items-center justify-center rounded-3xl border p-5 text-center transition ${
+                              isSelected
+                                ? "-translate-y-1 border-white/30 bg-white/[0.11] shadow-2xl shadow-sky-500/20"
+                                : "border-white/[0.12] hover:border-white/25"
+                            }`}
+                          >
+                            <OsIcon3D
+                              icon={entry.icon}
+                              osId={entry.id}
+                              size={isFullscreen ? 100 : 84}
+                              active={isSelected}
+                            />
+                            <div className="mt-3 text-sm font-semibold text-white">
+                              {entry.name}
+                            </div>
+                            <div className="mt-1 text-[11px] text-slate-300">
+                              {isHibernated ? (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2.5 py-0.5 text-[10px] font-medium text-amber-300">
+                                  <PauseCircle className="h-3 w-3" />
+                                  Open Apps Saved
+                                </span>
+                              ) : (
+                                "Click to select"
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </section>
+
+                    {selectedEntry && (
+                      <section className="liquid-glass rounded-3xl border border-white/15 p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-sm font-semibold text-white">
+                            Switch to {selectedEntry.name}
+                          </div>
+                          {overview.config.hibernated_os.some(
+                            (h) => h.toLowerCase() === selectedEntry.id.toLowerCase()
+                          ) && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await clearHibernatedFlag(selectedEntry.id);
+                                await refreshAll();
+                              }}
+                              className="text-[11px] text-slate-400 underline hover:text-amber-300"
+                            >
+                              Discard saved apps
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-2.5">
+                          {overview.can_hibernate_now && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleSwitch(selectedEntry.id, "hibernate")}
+                              className="inline-flex flex-1 items-center justify-center gap-2 rounded-full bg-sky-500 px-5 py-2.5 text-sm font-semibold text-slate-950 hover:bg-sky-400"
+                            >
+                              <Layers className="h-4 w-4" />
+                              Switch &amp; Keep Apps Open
+                              <ArrowRight className="h-4 w-4" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleSwitch(selectedEntry.id, "reboot")}
+                            className="inline-flex flex-1 items-center justify-center gap-2 rounded-full border border-white/15 bg-white/[0.06] px-5 py-2.5 text-sm font-semibold text-white hover:bg-white/[0.12]"
+                          >
+                            <Power className="h-4 w-4 text-emerald-400" />
+                            Restart into {selectedEntry.name}
+                          </button>
+                        </div>
+                      </section>
+                    )}
+                  </>
+                ) : (
+                  <section className="liquid-glass-card rounded-3xl border border-white/15 p-5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-sm font-bold text-white">
+                          Only {overview.current_os_name} Is Installed Right Now
+                        </h2>
+                        <p className="mt-1 text-xs text-slate-300">
+                          {(usbReport?.drives.length ?? 0) > 0
+                            ? `We see your ${usbReport?.drives[0].label} (${usbReport?.drives[0].size_gb.toFixed(1)} GB) plugged in! Go to Tab 2 (Pendrive & Install OS) to use it or set up Ubuntu / Linux alongside Windows.`
+                            : "Plug in a USB pendrive or open Tab 2 (Pendrive & Install OS) to install Ubuntu, CachyOS, or Fedora alongside Windows."}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setMainTab("pendrive")}
+                        className="inline-flex items-center gap-1.5 rounded-full bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-lg shadow-sky-500/20 hover:bg-sky-400"
+                      >
+                        <Usb className="h-3.5 w-3.5" />
+                        Open Pendrive &amp; Install OS
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </section>
+                )}
+
+                {/* Quick Hardware Strip */}
+                <section className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCcTab("wifi");
+                      setCcOpen(true);
+                    }}
+                    className="liquid-glass-pill flex items-center gap-2.5 rounded-2xl border border-white/15 px-3 py-2 text-left transition hover:border-sky-400/50"
                   >
-                    <span>{notice.message}</span>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {notice.action_label && (
+                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-sky-500/20 text-sky-300">
+                      <Wifi className="h-3.5 w-3.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-semibold text-white">Wi-Fi</div>
+                      <div className="truncate text-[10px] text-slate-300">
+                        {connectivity?.connected_ssid ?? "Connect"}
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCcTab("bluetooth");
+                      setCcOpen(true);
+                    }}
+                    className="liquid-glass-pill flex items-center gap-2.5 rounded-2xl border border-white/15 px-3 py-2 text-left transition hover:border-indigo-400/50"
+                  >
+                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-indigo-500/20 text-indigo-300">
+                      <Bluetooth className="h-3.5 w-3.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-semibold text-white">Bluetooth</div>
+                      <div className="truncate text-[10px] text-slate-300">
+                        {connectivity
+                          ? `${connectivity.bluetooth_devices.length} Found`
+                          : "Scanning..."}
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCcTab("hardware");
+                      setCcOpen(true);
+                    }}
+                    className="liquid-glass-pill flex items-center gap-2.5 rounded-2xl border border-white/15 px-3 py-2 text-left transition hover:border-emerald-400/50"
+                  >
+                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-300">
+                      <Keyboard className="h-3.5 w-3.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-semibold text-white">Keys &amp; Mouse</div>
+                      <div className="truncate text-[10px] text-emerald-300">
+                        {(overview.peripherals.detected_devices?.length ?? 0) > 0
+                          ? `${overview.peripherals.detected_devices?.length} Ready`
+                          : "Ready"}
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setMainTab("pendrive")}
+                    className="liquid-glass-pill flex items-center gap-2.5 rounded-2xl border border-white/15 px-3 py-2 text-left transition hover:border-amber-400/50"
+                  >
+                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-amber-500/20 text-amber-300">
+                      <Usb className="h-3.5 w-3.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-semibold text-white">Pendrive</div>
+                      <div className="truncate text-[10px] text-slate-300">
+                        {(usbReport?.drives.length ?? 0) > 0
+                          ? usbReport?.drives[0].label
+                          : "Plug In USB"}
+                      </div>
+                    </div>
+                  </button>
+                </section>
+              </div>
+            )}
+
+            {/* ===================== TAB 2: PENDRIVE & INSTALL OS ===================== */}
+            {mainTab === "pendrive" && (
+              <div className="space-y-4">
+                {/* Part A: Real Attached USB Pendrives */}
+                <section className="liquid-glass rounded-3xl border border-white/15 p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Usb className="h-4 w-4 text-emerald-400" />
+                      <h2 className="text-sm font-bold text-white">
+                        Attached USB Pendrives
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void refreshAll()}
+                      className="inline-flex items-center gap-1 rounded-full bg-white/[0.08] px-3 py-1 text-[11px] font-medium text-white hover:bg-white/15"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Refresh
+                    </button>
+                  </div>
+
+                  {usbReport && usbReport.drives.length > 0 ? (
+                    <div className="space-y-3">
+                      {usbReport.drives.map((usb) => (
+                        <div
+                          key={usb.id}
+                          className="rounded-2xl border border-emerald-400/35 bg-slate-950/55 p-4 space-y-2.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-white">
+                                <span>{usb.guide_title}</span>
+                                {usb.uefi_bootable && (
+                                  <span className="rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[10px] text-emerald-300">
+                                    Bootable Ready ✓
+                                  </span>
+                                )}
+                                {usb.os_bridge_bundled && (
+                                  <span className="rounded-full bg-sky-500/20 px-2.5 py-0.5 text-[10px] text-sky-300">
+                                    OS-Bridge Inside USB ✓
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-1 text-[11px] text-sky-300">
+                                {usb.size_gb.toFixed(1)} GB • {usb.partition_style} • {usb.partitions_summary}
+                              </div>
+                            </div>
+                          </div>
+
+                          <ul className="space-y-1 text-xs text-slate-200">
+                            {usb.guide_steps.map((s) => (
+                              <li key={s}>{s}</li>
+                            ))}
+                          </ul>
+
+                          <div className="flex flex-wrap gap-2 pt-1">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const msg = await bundleOsBridgeOnUsb(usb.id);
+                                  setFeedback(msg);
+                                  await refreshAll();
+                                } catch (e) {
+                                  setFeedback(String(e));
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-full bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                            >
+                              <Sparkles className="h-3.5 w-3.5" />
+                              {usb.os_bridge_bundled
+                                ? "Update OS-Bridge Inside Pendrive"
+                                : "Put OS-Bridge on This Pendrive"}
+                            </button>
+
+                            {usb.uefi_bootable && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  try {
+                                    const msg = await bootFromUsbNext(usb.id);
+                                    setFeedback(msg);
+                                  } catch (e) {
+                                    setFeedback(String(e));
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+                              >
+                                <Power className="h-3.5 w-3.5" />
+                                Boot Pendrive Next
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInstallerInitialStep(2);
+                                setInstallerOpen(true);
+                              }}
+                              className="rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/15"
+                            >
+                              Flash Linux with Rufus
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="rounded-2xl border border-dashed border-white/15 p-5 text-center text-xs text-slate-400">
+                      No USB pendrive detected right now. Plug in a pendrive (8 GB+) to inspect what&apos;s inside it and copy OS-Bridge onto it.
+                    </div>
+                  )}
+                </section>
+
+                {/* Part B: ALL Real Physical SSDs & Partitions */}
+                <section className="liquid-glass rounded-3xl border border-white/15 p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <HardDrive className="h-4 w-4 text-sky-400" />
+                      <h2 className="text-sm font-bold text-white">
+                        Your Real PC SSDs &amp; Storage
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInstallerInitialStep(3);
+                        setInstallerOpen(true);
+                      }}
+                      className="rounded-full bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+                    >
+                      Make Free Space for Linux
+                    </button>
+                  </div>
+
+                  {diskLayout?.all_disks && diskLayout.all_disks.length > 0 ? (
+                    <div className="space-y-2.5">
+                      {diskLayout.all_disks.map((disk) => (
+                        <div
+                          key={disk.disk_number}
+                          className="rounded-2xl border border-white/10 bg-slate-950/55 p-3.5 space-y-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-xs font-bold text-white">
+                              Disk {disk.disk_number}: {disk.name}
+                            </div>
+                            <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-[10px] font-medium text-sky-300">
+                              {disk.total_gb.toFixed(1)} GB • {disk.bus_type} • {disk.partition_style} • {disk.health}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap gap-1.5">
+                            {disk.partitions.map((p) => (
+                              <div
+                                key={p.number}
+                                className="rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-slate-200"
+                              >
+                                <span className="font-semibold text-white">
+                                  {p.drive_letter || p.kind || `Part ${p.number}`}
+                                </span>{" "}
+                                {p.label && `(${p.label}) `}
+                                • {p.size_gb.toFixed(1)} GB
+                                {p.free_gb > 0 && (
+                                  <span className="text-emerald-300">
+                                    {" "}
+                                    ({p.free_gb.toFixed(1)} GB free)
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-xs text-slate-400">Loading real disk inventory...</div>
+                  )}
+                </section>
+
+                {/* Part C: Simple 1-2-3 Visual How-To */}
+                <section className="liquid-glass rounded-3xl border border-white/10 p-4">
+                  <div className="text-xs font-bold text-white mb-2">
+                    How Dual-Boot Installation Works (3 Easy Steps)
+                  </div>
+                  <div className="grid gap-2.5 sm:grid-cols-3 text-[11px] text-slate-300">
+                    <div className="rounded-2xl bg-white/[0.04] p-3">
+                      <div className="font-semibold text-sky-300">Step 1: USB + OS-Bridge</div>
+                      Put your Linux ISO on the pendrive with Rufus, then click{" "}
+                      <strong>Put OS-Bridge on This Pendrive</strong>.
+                    </div>
+                    <div className="rounded-2xl bg-white/[0.04] p-3">
+                      <div className="font-semibold text-emerald-300">Step 2: Carve Space</div>
+                      Click <strong>Make Free Space for Linux</strong> to safely free ~60 GB on your SSD without touching files.
+                    </div>
+                    <div className="rounded-2xl bg-white/[0.04] p-3">
+                      <div className="font-semibold text-violet-300">Step 3: Install &amp; Attach</div>
+                      Boot from pendrive → install Linux onto the Free Space → run{" "}
+                      <code className="text-emerald-300">sudo bash attach-linux.sh</code> from USB!
+                    </div>
+                  </div>
+                </section>
+              </div>
+            )}
+
+            {/* ===================== TAB 3: STARTUP & FIXES ===================== */}
+            {mainTab === "startup" && (
+              <div className="space-y-4">
+                <section className="liquid-glass rounded-3xl border border-white/15 p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-bold text-white">
+                        OS-Bridge Startup Boot Screen
+                      </h2>
+                      <p className="text-xs text-slate-300">
+                        {overview.efi_status.summary}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={handleInstallEfi}
+                        className="rounded-full bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                      >
+                        Install to Startup Menu
+                      </button>
+                      {overview.efi_status.deactivated ? (
                         <button
                           type="button"
-                          onClick={() => handleFixNotice(notice.id)}
-                          className="inline-flex items-center gap-1 rounded-full bg-amber-400 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-300"
+                          onClick={handleReactivate}
+                          className="rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
                         >
-                          <Wrench className="h-3 w-3" />
-                          {notice.action_label}
+                          Turn On Startup Menu
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleDeactivate}
+                          className="rounded-full border border-amber-500/40 bg-amber-500/15 px-4 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
+                        >
+                          Pause (Keep Settings)
                         </button>
                       )}
                       <button
                         type="button"
-                        onClick={() => handleDismissNotice(notice.id)}
-                        title="Don't show again"
-                        aria-label="Dismiss notice"
-                        className="rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                        onClick={handleRebootBios}
+                        className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-1.5 text-xs text-white hover:bg-white/15"
                       >
-                        <X className="h-3.5 w-3.5" />
+                        <RotateCcw className="h-3 w-3" />
+                        Reboot to BIOS
                       </button>
                     </div>
                   </div>
-                ))}
+                </section>
+
+                <section className="liquid-glass rounded-3xl border border-white/15 p-5 space-y-2.5">
+                  <div className="text-sm font-bold text-white">
+                    Simple 1-Click Dual-Boot Fixes
+                  </div>
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    {overview.guards.map((g) => (
+                      <div
+                        key={g.id}
+                        className="flex flex-col justify-between gap-2 rounded-2xl border border-white/10 bg-slate-950/55 p-3.5"
+                      >
+                        <div>
+                          <div className="flex items-center justify-between gap-2 text-xs font-semibold text-white">
+                            <span>{g.title}</span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] ${
+                                g.status === "ok"
+                                  ? "bg-emerald-500/20 text-emerald-300"
+                                  : "bg-amber-500/20 text-amber-300"
+                              }`}
+                            >
+                              {g.status === "ok" ? "Good ✓" : "Fix Available"}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-[11px] text-slate-300">{g.details}</p>
+                        </div>
+                        {g.can_fix && (
+                          <button
+                            type="button"
+                            onClick={() => handleFixNotice(g.id)}
+                            className="inline-flex w-fit items-center gap-1 rounded-full bg-amber-400 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-300"
+                          >
+                            <Wrench className="h-3 w-3" />
+                            {g.fix_label}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                {overview.action_notices.length > 0 && (
+                  <div className="space-y-2">
+                    {overview.action_notices.map((n) => (
+                      <div
+                        key={n.id}
+                        className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/[0.04] px-4 py-2 text-xs text-slate-300"
+                      >
+                        <span>{n.message}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleDismissNotice(n.id)}
+                          className="text-slate-400 hover:text-white"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
             {/* Quiet Minimalist Attribution Strip */}
-            <div className="pt-1 text-center text-[11px] text-slate-500">
+            <div className="pt-1 text-center text-[11px] text-slate-400">
               {DONATION_CONFIG.originBadge} •{" "}
               <button
                 type="button"
                 onClick={() => setSupportOpen(true)}
-                className="text-slate-400 hover:text-white"
+                className="font-medium text-slate-300 hover:text-white"
               >
-                {DONATION_CONFIG.developerName}
+                {DONATION_CONFIG.developerName} ({DONATION_CONFIG.developerPhone})
               </button>
             </div>
           </div>
@@ -860,7 +1090,7 @@ function MacOsStyleSwitcher() {
         open={explainerOpen}
         onClose={() => setExplainerOpen(false)}
         onOpenInstaller={() => {
-          setInstallerInitialStep(1);
+          setInstallerInitialStep(2);
           setInstallerOpen(true);
         }}
       />
@@ -902,6 +1132,7 @@ function MacOsStyleSwitcher() {
           osManager={osManager}
           onOpenInstaller={() => {
             setSettingsOpen(false);
+            setInstallerInitialStep(2);
             setInstallerOpen(true);
           }}
           onSaveConfig={handleSaveConfig}

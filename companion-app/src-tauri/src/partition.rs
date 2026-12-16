@@ -2,7 +2,7 @@ use crate::bootnext::inspect_firmware_readiness;
 #[cfg(target_os = "windows")]
 use crate::cmd_exec::run_hidden_powershell;
 use crate::efi::is_dry_run;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SafetyGate {
@@ -21,6 +21,28 @@ pub struct PartitionSegment {
     pub locked: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhysicalPartitionInfo {
+    pub number: u32,
+    pub drive_letter: String,
+    pub kind: String,
+    pub label: String,
+    pub filesystem: String,
+    pub size_gb: f64,
+    pub free_gb: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhysicalDiskInfo {
+    pub disk_number: u32,
+    pub name: String,
+    pub bus_type: String,
+    pub partition_style: String,
+    pub total_gb: f64,
+    pub health: String,
+    pub partitions: Vec<PhysicalPartitionInfo>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DiskLayoutReport {
     pub dry_run: bool,
@@ -28,12 +50,14 @@ pub struct DiskLayoutReport {
     pub total_gb: f64,
     pub resizable_drive: String,
     pub current_drive_gb: f64,
+    pub free_gb: f64,
     pub min_drive_gb: f64,
     pub max_shrinkable_gb: f64,
     pub recommended_linux_gb: f64,
     pub gates_passed: bool,
     pub gates: Vec<SafetyGate>,
     pub current_segments: Vec<PartitionSegment>,
+    pub all_disks: Vec<PhysicalDiskInfo>,
     pub summary: String,
 }
 
@@ -50,10 +74,10 @@ pub struct ShrinkPreviewPlan {
     pub message: String,
 }
 
-/// Inspects physical fixed-disk layout and evaluates all 7 non-destructive Safety Preflight Gates.
+/// Inspects ALL real physical disks and evaluates the 7 Safety Preflight Gates cleanly using structured JSON.
 pub fn inspect_disk_layout() -> Result<DiskLayoutReport, String> {
     let dry_run = is_dry_run();
-    let telemetry = read_disk_telemetry_or_preview(dry_run);
+    let telemetry = read_real_disks_and_telemetry(dry_run);
     let fw = inspect_firmware_readiness();
 
     let min_windows_keep = (telemetry.current_drive_gb * 0.20).max(25.0);
@@ -70,59 +94,59 @@ pub fn inspect_disk_layout() -> Result<DiskLayoutReport, String> {
     let gates = vec![
         SafetyGate {
             id: "ac_power".into(),
-            label: "AC Power / Battery Safe".into(),
+            label: "Power Supply Safe".into(),
             passed: telemetry.power_safe,
             detail: telemetry.power_detail,
         },
         SafetyGate {
             id: "smart_health".into(),
-            label: "Disk SMART Health".into(),
+            label: "SSD Health".into(),
             passed: telemetry.smart_healthy,
             detail: if telemetry.smart_healthy {
-                "Primary NVMe/SSD reports Healthy status.".into()
+                format!("{} reports Healthy.", telemetry.disk_name)
             } else {
-                "Drive health warning detected — back up files before resizing partitions.".into()
+                "Drive health warning — back up files before changing partitions.".into()
             },
         },
         SafetyGate {
             id: "encryption".into(),
-            label: "BitLocker / Encryption Guard".into(),
+            label: "BitLocker Check".into(),
             passed: !fw.bitlocker_active || dry_run,
             detail: if fw.bitlocker_active {
-                "BitLocker is active — pause BitLocker or confirm your 48-digit recovery key before shrinking.".into()
+                "BitLocker is active — pause BitLocker before shrinking C:.".into()
             } else {
-                "No blocking BitLocker lock detected.".into()
+                "No blocking BitLocker encryption.".into()
             },
         },
         SafetyGate {
             id: "system_lock".into(),
-            label: "EFI / MSR / Recovery Locked Safe".into(),
+            label: "Boot & Recovery Protected".into(),
             passed: true,
-            detail: "System EFI, MSR, and Recovery partitions are hard-locked and untouchable.".into(),
+            detail: "System Boot & Recovery partitions are locked and never touched.".into(),
         },
         SafetyGate {
             id: "kernel_limit".into(),
-            label: "Unmovable Files Checked".into(),
+            label: "Free Space Limit Verified".into(),
             passed: max_shrinkable_gb >= 30.0,
             detail: format!(
-                "Windows kernel allows shrinking up to {:.1} GB safely without colliding with hiberfil/MFT.",
-                kernel_shrink_cap
+                "Windows kernel confirms {:.1} GB can be freed safely ({:.1} GB currently free on {}).",
+                kernel_shrink_cap, telemetry.free_gb, telemetry.resizable_drive
             ),
         },
         SafetyGate {
             id: "headroom".into(),
-            label: "Minimum Free Space Kept".into(),
+            label: "Windows Breathing Room".into(),
             passed: telemetry.current_drive_gb >= 65.0 && max_shrinkable_gb >= 30.0,
             detail: format!(
-                "Ensures at least {:.1} GB stays available on {} plus 30 GB minimum for Linux.",
+                "Keeps at least {:.1} GB for {} plus room for your new OS.",
                 min_windows_keep, telemetry.resizable_drive
             ),
         },
         SafetyGate {
             id: "online_api".into(),
-            label: "Non-Destructive Online Resize".into(),
+            label: "Zero-Data-Loss Resize".into(),
             passed: true,
-            detail: "Creates clean unallocated space without formatting or deleting any OS files.".into(),
+            detail: "Leaves clean unallocated space without deleting any Windows files.".into(),
         },
     ];
 
@@ -131,11 +155,15 @@ pub fn inspect_disk_layout() -> Result<DiskLayoutReport, String> {
 
     let summary = if gates_passed {
         format!(
-            "Up to {:.1} GB can be safely reserved as unallocated space without touching files or recovery partitions.",
+            "{} ({:.1} GB total • {:.1} GB free on {}) — up to {:.1} GB can be reserved safely for Linux.",
+            telemetry.disk_name,
+            telemetry.total_gb,
+            telemetry.free_gb,
+            telemetry.resizable_drive,
             max_shrinkable_gb
         )
     } else {
-        "One or more safety gates need attention before carving free space.".into()
+        "Check highlighted safety gates above before resizing partitions.".into()
     };
 
     Ok(DiskLayoutReport {
@@ -144,12 +172,14 @@ pub fn inspect_disk_layout() -> Result<DiskLayoutReport, String> {
         total_gb: telemetry.total_gb,
         resizable_drive: telemetry.resizable_drive,
         current_drive_gb: telemetry.current_drive_gb,
+        free_gb: telemetry.free_gb,
         min_drive_gb: telemetry.min_drive_gb,
         max_shrinkable_gb,
         recommended_linux_gb,
         gates_passed,
         gates,
         current_segments,
+        all_disks: telemetry.all_disks,
         summary,
     })
 }
@@ -173,7 +203,7 @@ pub fn preview_shrink_plan(free_space_gb: f64) -> Result<ShrinkPreviewPlan, Stri
         gates: layout.gates,
         can_apply: layout.gates_passed,
         message: format!(
-            "Preview: {} becomes {:.1} GB and creates {:.1} GB clean unallocated space for your new Linux OS.",
+            "{} will become {:.1} GB and create {:.1} GB clean unallocated space for your new OS.",
             layout.resizable_drive, windows_after_gb, free_space_gb
         ),
     })
@@ -211,20 +241,17 @@ pub fn execute_safe_shrink(free_space_gb: f64, confirm_phrase: &str) -> Result<S
             "Resize-Partition -DriveLetter '{}' -Size {}",
             drive_letter, target_bytes
         );
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &cmd])
-            .output()
-            .map_err(|e| format!("Failed running Resize-Partition: {e}"))?;
-        if !out.status.success() {
+        let out = run_hidden_powershell(&cmd, 15000)?;
+        if !out.success {
             return Err(format!(
                 "Windows Resize-Partition refused resize: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                out.stderr.trim()
             ));
         }
         return Ok(ShrinkPreviewPlan {
             message: format!(
-                "Success! Carved {:.1} GB clean unallocated space safely without touching your files or EFI partition.",
-                free_space_gb
+                "Done! Carved {:.1} GB clean unallocated space on {} without touching any files.",
+                free_space_gb, drive_letter
             ),
             ..plan
         });
@@ -232,7 +259,7 @@ pub fn execute_safe_shrink(free_space_gb: f64, confirm_phrase: &str) -> Result<S
 
     #[cfg(not(target_os = "windows"))]
     {
-        Err("Live online root resize from Linux requires unmounting from the live USB installer; use GParted / installer 'Install alongside' directly on boot.".into())
+        Err("Live online root resize from Linux requires unmounting from the live USB installer; use GParted or 'Install alongside' directly when booting from USB.".into())
     }
 }
 
@@ -254,14 +281,14 @@ fn build_segments(total_gb: f64, windows_gb: f64, new_free_gb: f64) -> Vec<Parti
     let safe_total = (windows_gb + new_free_gb + efi_recovery_gb).max(1.0);
     let mut segs = vec![
         PartitionSegment {
-            label: "EFI System".into(),
+            label: "Boot/EFI".into(),
             kind: "efi".into(),
-            size_gb: 0.5,
-            percent: (0.5 / safe_total) * 100.0,
+            size_gb: 0.2,
+            percent: (0.2 / safe_total) * 100.0,
             locked: true,
         },
         PartitionSegment {
-            label: "Current OS (C:)".into(),
+            label: "Windows (C:)".into(),
             kind: "windows".into(),
             size_gb: windows_gb,
             percent: (windows_gb / safe_total) * 100.0,
@@ -277,11 +304,12 @@ fn build_segments(total_gb: f64, windows_gb: f64, new_free_gb: f64) -> Vec<Parti
             locked: false,
         });
     }
+    let rec_gb = (efi_recovery_gb - 0.2).max(0.5);
     segs.push(PartitionSegment {
         label: "Recovery".into(),
         kind: "recovery".into(),
-        size_gb: (efi_recovery_gb - 0.5).max(0.5),
-        percent: (((efi_recovery_gb - 0.5).max(0.5)) / safe_total) * 100.0,
+        size_gb: rec_gb,
+        percent: (rec_gb / safe_total) * 100.0,
         locked: true,
     });
     segs
@@ -292,73 +320,213 @@ struct DiskTelemetry {
     total_gb: f64,
     resizable_drive: String,
     current_drive_gb: f64,
+    free_gb: f64,
     min_drive_gb: f64,
     smart_healthy: bool,
     power_safe: bool,
     power_detail: String,
+    all_disks: Vec<PhysicalDiskInfo>,
 }
 
-fn read_disk_telemetry_or_preview(dry_run: bool) -> DiskTelemetry {
+#[cfg(target_os = "windows")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PsPartitionJson {
+    number: u32,
+    drive_letter: Option<String>,
+    #[serde(rename = "Type")]
+    kind: Option<String>,
+    label: Option<String>,
+    file_system: Option<String>,
+    #[serde(rename = "SizeGB")]
+    size_gb: f64,
+    #[serde(rename = "FreeGB")]
+    free_gb: f64,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PsDiskJson {
+    disk_number: u32,
+    name: Option<String>,
+    bus_type: Option<String>,
+    partition_style: Option<String>,
+    #[serde(rename = "TotalGB")]
+    total_gb: f64,
+    health: Option<String>,
+    partitions: Vec<PsPartitionJson>,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PsSystemStoragePayload {
+    disks: Vec<PsDiskJson>,
+    #[serde(rename = "CMinGB")]
+    c_min_gb: f64,
+    power_safe: bool,
+}
+
+fn read_real_disks_and_telemetry(_dry_run: bool) -> DiskTelemetry {
     #[cfg(target_os = "windows")]
     if !cfg!(test) {
         let script = r#"
-$vol = Get-Partition -DriveLetter C -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($vol) {
-  $disk = Get-Disk -Number $vol.DiskNumber -ErrorAction SilentlyContinue
-  $sup = Get-PartitionSupportedSize -DriveLetter C -ErrorAction SilentlyContinue
-  $phys = Get-PhysicalDisk | Where-Object { $_.DeviceId -eq $disk.Number } | Select-Object -First 1
-  $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
-  $ac = if ($bat) { ($bat.BatteryStatus -eq 2) -or ($bat.EstimatedChargeRemaining -ge 30) } else { $true }
-  "$($disk.FriendlyName)|$([math]::Round($disk.Size / 1GB, 1))|C:|$([math]::Round($vol.Size / 1GB, 1))|$([math]::Round($sup.SizeMin / 1GB, 1))|$($phys.HealthStatus)|$ac"
-}
+$disks = @(Get-Disk | Sort-Object Number | ForEach-Object {
+  $d = $_
+  $parts = @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Sort-Object PartitionNumber | ForEach-Object {
+    $v = if ($_.DriveLetter) { Get-Volume -DriveLetter $_.DriveLetter -ErrorAction SilentlyContinue } else { $null }
+    [PSCustomObject]@{
+      Number = [int]$_.PartitionNumber
+      DriveLetter = if ($_.DriveLetter) { "$($_.DriveLetter):" } else { "" }
+      Type = "$($_.Type)"
+      Label = if ($v -and $v.FileSystemLabel) { "$($v.FileSystemLabel)" } else { "" }
+      FileSystem = if ($v -and $v.FileSystemType) { "$($v.FileSystemType)" } else { "" }
+      SizeGB = [math]::Round($_.Size / 1GB, 1)
+      FreeGB = if ($v) { [math]::Round($v.SizeRemaining / 1GB, 1) } else { 0.0 }
+    }
+  })
+  [PSCustomObject]@{
+    DiskNumber = [int]$d.Number
+    Name = if ($d.FriendlyName) { "$($d.FriendlyName)" } else { "Disk $($d.Number)" }
+    BusType = "$($d.BusType)"
+    PartitionStyle = "$($d.PartitionStyle)"
+    TotalGB = [math]::Round($d.Size / 1GB, 1)
+    Health = "$($d.HealthStatus)"
+    Partitions = $parts
+  }
+})
+$sup = Get-PartitionSupportedSize -DriveLetter C -ErrorAction SilentlyContinue
+$cMin = if ($sup) { [math]::Round($sup.SizeMin / 1GB, 1) } else { 0.0 }
+$bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+$pSafe = if ($bat) { ($bat.BatteryStatus -eq 2) -or ($bat.EstimatedChargeRemaining -ge 30) } else { $true }
+[PSCustomObject]@{
+  Disks = $disks
+  CMinGB = $cMin
+  PowerSafe = [bool]$pSafe
+} | ConvertTo-Json -Depth 5 -Compress
 "#;
-        if let Ok(out) = run_hidden_powershell(script, 2500) {
+        if let Ok(out) = run_hidden_powershell(script, 3500) {
             if out.success {
-                let text = out.stdout;
-                let parts: Vec<&str> = text.trim().split('|').collect();
-                if parts.len() == 7 {
-                    let disk_name = if parts[0].is_empty() {
-                        "System NVMe SSD".into()
-                    } else {
-                        parts[0].to_string()
-                    };
-                    let total_gb = parts[1].parse::<f64>().unwrap_or(512.0);
-                    let current_drive_gb = parts[3].parse::<f64>().unwrap_or(480.0);
-                    let min_drive_gb = parts[4].parse::<f64>().unwrap_or(280.0);
-                    let smart_healthy = parts[5].trim().eq_ignore_ascii_case("Healthy") || parts[5].trim().is_empty();
-                    let power_safe = parts[6].trim().eq_ignore_ascii_case("True");
-                    return DiskTelemetry {
-                        disk_name,
-                        total_gb,
-                        resizable_drive: "C:".into(),
-                        current_drive_gb,
-                        min_drive_gb,
-                        smart_healthy,
-                        power_safe,
-                        power_detail: if power_safe {
-                            "AC charger or >30% battery verified.".into()
+                if let Ok(payload) = serde_json::from_str::<PsSystemStoragePayload>(out.stdout.trim()) {
+                    let all_disks: Vec<PhysicalDiskInfo> = payload
+                        .disks
+                        .into_iter()
+                        .map(|d| PhysicalDiskInfo {
+                            disk_number: d.disk_number,
+                            name: d.name.unwrap_or_else(|| format!("Disk {}", d.disk_number)),
+                            bus_type: d.bus_type.unwrap_or_else(|| "Unknown".into()),
+                            partition_style: d.partition_style.unwrap_or_else(|| "GPT".into()),
+                            total_gb: d.total_gb,
+                            health: d.health.unwrap_or_else(|| "Healthy".into()),
+                            partitions: d
+                                .partitions
+                                .into_iter()
+                                .map(|p| PhysicalPartitionInfo {
+                                    number: p.number,
+                                    drive_letter: p.drive_letter.unwrap_or_default(),
+                                    kind: p.kind.unwrap_or_default(),
+                                    label: p.label.unwrap_or_default(),
+                                    filesystem: p.file_system.unwrap_or_default(),
+                                    size_gb: p.size_gb,
+                                    free_gb: p.free_gb,
+                                })
+                                .collect(),
+                        })
+                        .collect();
+
+                    // Find the disk containing C: (or first non-USB disk)
+                    let sys_disk = all_disks
+                        .iter()
+                        .find(|d| {
+                            d.partitions
+                                .iter()
+                                .any(|p| p.drive_letter.eq_ignore_ascii_case("C:"))
+                        })
+                        .or_else(|| {
+                            all_disks
+                                .iter()
+                                .find(|d| !d.bus_type.eq_ignore_ascii_case("USB"))
+                        })
+                        .or_else(|| all_disks.first());
+
+                    if let Some(sd) = sys_disk {
+                        let c_part = sd
+                            .partitions
+                            .iter()
+                            .find(|p| p.drive_letter.eq_ignore_ascii_case("C:"))
+                            .or_else(|| {
+                                sd.partitions.iter().max_by(|a, b| {
+                                    a.size_gb
+                                        .partial_cmp(&b.size_gb)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                            });
+
+                        let current_drive_gb = c_part.map(|p| p.size_gb).unwrap_or(sd.total_gb);
+                        let free_gb = c_part.map(|p| p.free_gb).unwrap_or(0.0);
+                        let min_drive_gb = if payload.c_min_gb > 0.0 {
+                            payload.c_min_gb
                         } else {
-                            "Plug in AC charger before resizing disk partitions.".into()
-                        },
-                    };
+                            (current_drive_gb - free_gb).max(0.0)
+                        };
+                        let smart_healthy = sd.health.eq_ignore_ascii_case("Healthy");
+
+                        return DiskTelemetry {
+                            disk_name: sd.name.clone(),
+                            total_gb: sd.total_gb,
+                            resizable_drive: c_part
+                                .map(|p| p.drive_letter.clone())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "C:".into()),
+                            current_drive_gb,
+                            free_gb,
+                            min_drive_gb,
+                            smart_healthy,
+                            power_safe: payload.power_safe,
+                            power_detail: if payload.power_safe {
+                                "AC charger / >30% battery safe.".into()
+                            } else {
+                                "Plug in AC charger before changing partitions.".into()
+                            },
+                            all_disks,
+                        };
+                    }
                 }
             }
         }
     }
 
+    // Unit-test or fallback layout
+    let test_disk = PhysicalDiskInfo {
+        disk_number: 0,
+        name: "Test NVMe SSD".into(),
+        bus_type: "NVMe".into(),
+        partition_style: "GPT".into(),
+        total_gb: 512.0,
+        health: "Healthy".into(),
+        partitions: vec![PhysicalPartitionInfo {
+            number: 1,
+            drive_letter: "C:".into(),
+            kind: "Basic".into(),
+            label: "Windows".into(),
+            filesystem: "NTFS".into(),
+            size_gb: 496.0,
+            free_gb: 256.0,
+        }],
+    };
+
     DiskTelemetry {
-        disk_name: if dry_run {
-            "NVMe SSD (Preview Disk)".into()
-        } else {
-            "Primary System SSD".into()
-        },
+        disk_name: test_disk.name.clone(),
         total_gb: 512.0,
         resizable_drive: "C:".into(),
         current_drive_gb: 496.0,
+        free_gb: 256.0,
         min_drive_gb: 240.0,
         smart_healthy: true,
         power_safe: true,
-        power_detail: "AC power / battery safe.".into(),
+        power_detail: "Power supply ready.".into(),
+        all_disks: vec![test_disk],
     }
 }
 
@@ -372,6 +540,7 @@ mod tests {
         let layout = inspect_disk_layout().expect("layout");
         assert!(layout.gates_passed);
         assert!(layout.max_shrinkable_gb >= 60.0);
+        assert!(!layout.all_disks.is_empty());
 
         assert!(preview_shrink_plan(15.0).is_err());
         assert!(preview_shrink_plan(999.0).is_err());

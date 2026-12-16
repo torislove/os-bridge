@@ -312,18 +312,46 @@ export interface PartitionSegment {
   locked: boolean;
 }
 
+export interface PhysicalPartitionInfo {
+  number: number;
+  drive_letter: string;
+  kind: string;
+  label: string;
+  filesystem: string;
+  size_gb: number;
+  free_gb: number;
+}
+
+export interface PhysicalDiskInfo {
+  disk_number: number;
+  name: string;
+  bus_type: string;
+  partition_style: string;
+  total_gb: number;
+  health: string;
+  partitions: PhysicalPartitionInfo[];
+}
+
+export interface AdminStatus {
+  is_admin: boolean;
+  dry_run: boolean;
+  message: string;
+}
+
 export interface DiskLayoutReport {
   dry_run: boolean;
   disk_name: string;
   total_gb: number;
   resizable_drive: string;
   current_drive_gb: number;
+  free_gb: number;
   min_drive_gb: number;
   max_shrinkable_gb: number;
   recommended_linux_gb: number;
   gates_passed: boolean;
   gates: SafetyGate[];
   current_segments: PartitionSegment[];
+  all_disks: PhysicalDiskInfo[];
   summary: string;
 }
 
