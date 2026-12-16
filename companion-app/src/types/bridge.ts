@@ -266,6 +266,8 @@ export interface UsbInstallerPlan {
 
 export interface UsbDriveReport {
   id: string;
+  disk_number?: number | null;
+  needs_format?: boolean;
   label: string;
   size_gb: number;
   free_gb: number;

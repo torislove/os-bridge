@@ -12,6 +12,8 @@ static LAST_KNOWN_USBS: Mutex<Option<Vec<UsbDriveReport>>> = Mutex::new(None);
 #[derive(Debug, Clone, Serialize)]
 pub struct UsbDriveReport {
     pub id: String,
+    pub disk_number: Option<u32>,
+    pub needs_format: bool,
     pub label: String,
     pub size_gb: f64,
     pub free_gb: f64,
@@ -92,13 +94,27 @@ pub fn inspect_usb_drives() -> UsbInspectionReport {
     }
 }
 
+/// Checks whether a `UsbDriveReport` matches a frontend-supplied identifier (`D:`, `DISK:1`, etc.).
+pub fn usb_matches_id(drive: &UsbDriveReport, usb_id: &str) -> bool {
+    let trimmed = usb_id.trim();
+    if drive.id.eq_ignore_ascii_case(trimmed) || drive.partitions_summary.contains(trimmed) {
+        return true;
+    }
+    if let Some(n) = drive.disk_number {
+        if format!("DISK:{n}").eq_ignore_ascii_case(trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Arms one-shot firmware `BootNext` for a verified UEFI bootable USB drive.
 pub fn boot_from_usb_next(usb_id: &str) -> Result<String, String> {
     let report = inspect_usb_drives();
     let drive = report
         .drives
         .iter()
-        .find(|d| d.id.eq_ignore_ascii_case(usb_id) || d.partitions_summary.contains(usb_id))
+        .find(|d| usb_matches_id(d, usb_id))
         .ok_or_else(|| {
             format!(
                 "Safety block: '{usb_id}' was not found among attached USB pendrives. Internal NVMe/SSD drives are strictly protected."
@@ -193,6 +209,7 @@ struct PartitionVolMeta {
 
 /// Inspects a set of mounted partition roots belonging to the SAME physical USB pendrive.
 pub fn inspect_usb_partition_group(
+    disk_number: Option<u32>,
     disk_name: &str,
     primary_id: &str,
     total_size_gb: f64,
@@ -462,18 +479,35 @@ pub fn inspect_usb_partition_group(
         None
     };
 
+    let needs_format = parts.is_empty();
+    let partitions_summary = if parts.is_empty() {
+        format!(
+            "Physical USB Disk {} ({:.1} GB) • No usable partition / drive letter yet",
+            disk_number.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+            total_size_gb
+        )
+    } else {
+        part_labels.join(" • ")
+    };
+
     UsbDriveReport {
         id: primary_id.to_string(),
+        disk_number,
+        needs_format,
         label: disk_name.to_string(),
         size_gb: total_size_gb,
         free_gb: (total_free_gb * 10.0).round() / 10.0,
         filesystem: if fs_list.is_empty() {
-            "Unknown".into()
+            if needs_format {
+                "Unformatted / RAW".into()
+            } else {
+                "Unknown".into()
+            }
         } else {
             fs_list.join(" + ")
         },
         partition_style: partition_style.to_string(),
-        partitions_summary: part_labels.join(" • "),
+        partitions_summary,
         created_by,
         uefi_bootable,
         boot_partition_id,
@@ -530,77 +564,102 @@ fn scan_real_usb_disks() -> Result<Vec<UsbDriveReport>, String> {
     #[cfg(target_os = "windows")]
     {
         let script = r#"
-Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
+Get-CimInstance -Namespace root\Microsoft\Windows\Storage -ClassName MSFT_Disk | Where-Object {
+  $_.BusType -eq 7 -or $_.FriendlyName -match 'USB|Flash|SanDisk|Kingston|Cruzer|PNY|Lexar'
+} | ForEach-Object {
   $d = $_
-  $parts = Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter }
+  $pStyle = switch ($d.PartitionStyle) { 1 { 'MBR' } 2 { 'GPT' } default { 'RAW' } }
+  $parts = Get-CimInstance -Namespace root\Microsoft\Windows\Storage -ClassName MSFT_Partition -Filter "DiskNumber=$($d.Number)" -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -and [int]$_.DriveLetter -ne 0 }
   $vols = @($parts | ForEach-Object {
-    $v = Get-Volume -DriveLetter $_.DriveLetter -ErrorAction SilentlyContinue
-    if ($v) { "$($_.DriveLetter):?$($v.FileSystemLabel)?$($v.FileSystemType)?$([math]::Round($v.Size/1GB,2))?$([math]::Round($v.SizeRemaining/1GB,2))" }
+    $dl = [string]$_.DriveLetter
+    $v = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='${dl}:'" -ErrorAction SilentlyContinue
+    if ($v) {
+      "${dl}:?$($v.VolumeName)?$($v.FileSystem)?$([math]::Round($v.Size/1GB,2))?$([math]::Round($v.FreeSpace/1GB,2))"
+    }
   }) -join ';'
-  "$($d.FriendlyName)`t$([math]::Round($d.Size/1GB,1))`t$($d.PartitionStyle)`t$vols"
+  "$($d.Number)`t$($d.FriendlyName)`t$([math]::Round($d.Size/1GB,1))`t$pStyle`t$vols"
 }
 "#;
-        let res = run_hidden_powershell(script, 20000)?;
+        let res = run_hidden_powershell(script, 15000)?;
         if !res.success {
-            return Err("PowerShell USB scan failed".into());
+            return Err("PowerShell USB CIM scan failed".into());
         }
         for line in res.stdout.lines() {
-                    let cols: Vec<&str> = line.trim().split('\t').collect();
-                    if cols.len() < 4 {
-                        continue;
-                    }
-                    let disk_name = if cols[0].trim().is_empty() {
-                        "USB Pendrive".into()
-                    } else {
-                        cols[0].trim().to_string()
-                    };
-                    let total_size_gb = cols[1].trim().parse::<f64>().unwrap_or(0.0);
-                    let partition_style = cols[2].trim().to_string();
+            let clean_line = line.trim_end_matches(&['\r', '\n'][..]);
+            if clean_line.trim().is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = clean_line.split('\t').collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            let disk_num = cols[0].trim().parse::<u32>().ok();
+            let disk_name = if cols[1].trim().is_empty() {
+                "USB Pendrive".into()
+            } else {
+                cols[1].trim().to_string()
+            };
+            let total_size_gb = cols[2].trim().parse::<f64>().unwrap_or(0.0);
+            let partition_style = cols[3].trim().to_string();
+            let vols_col = cols.get(4).copied().unwrap_or("");
 
-                    let mut parsed_parts: Vec<(PathBuf, String, String, String, f64)> = Vec::new();
-                    let mut metas: Vec<PartitionVolMeta> = Vec::new();
+            let mut parsed_parts: Vec<(PathBuf, String, String, String, f64)> = Vec::new();
+            let mut metas: Vec<PartitionVolMeta> = Vec::new();
 
-                    for chunk in cols[3].split(';') {
-                        if chunk.trim().is_empty() {
-                            continue;
-                        }
-                        let fields: Vec<&str> = chunk.split('?').collect();
-                        if fields.len() == 5 {
-                            let dl = fields[0].trim().to_string();
-                            let vlabel = fields[1].trim().to_string();
-                            let vfs = fields[2].trim().to_string();
-                            let vsize = fields[3].trim().parse::<f64>().unwrap_or(0.0);
-                            let vfree = fields[4].trim().parse::<f64>().unwrap_or(0.0);
-                            metas.push(PartitionVolMeta {
-                                drive_letter: dl.clone(),
-                                size_gb: vsize,
-                            });
-                            parsed_parts.push((
-                                PathBuf::from(format!("{dl}\\")),
-                                dl,
-                                vlabel,
-                                vfs,
-                                vfree,
-                            ));
-                        }
-                    }
+            for chunk in vols_col.split(';') {
+                if chunk.trim().is_empty() {
+                    continue;
+                }
+                let fields: Vec<&str> = chunk.split('?').collect();
+                if fields.len() == 5 {
+                    let dl = fields[0].trim().to_string();
+                    let vlabel = fields[1].trim().to_string();
+                    let vfs = fields[2].trim().to_string();
+                    let vsize = fields[3].trim().parse::<f64>().unwrap_or(0.0);
+                    let vfree = fields[4].trim().parse::<f64>().unwrap_or(0.0);
+                    metas.push(PartitionVolMeta {
+                        drive_letter: dl.clone(),
+                        size_gb: vsize,
+                    });
+                    parsed_parts.push((
+                        PathBuf::from(format!("{dl}\\")),
+                        dl,
+                        vlabel,
+                        vfs,
+                        vfree,
+                    ));
+                }
+            }
 
-                    // Prefer largest partition (or RUFUS main partition) as primary ID
-                    let primary_id = metas
-                        .iter()
-                        .max_by(|a, b| a.size_gb.partial_cmp(&b.size_gb).unwrap_or(std::cmp::Ordering::Equal))
-                        .map(|m| m.drive_letter.clone())
-                        .unwrap_or_else(|| "USB".into());
+            let primary_id = metas
+                .iter()
+                .max_by(|a, b| a.size_gb.partial_cmp(&b.size_gb).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|m| m.drive_letter.clone())
+                .unwrap_or_else(|| {
+                    disk_num
+                        .map(|n| format!("DISK:{n}"))
+                        .unwrap_or_else(|| "USB".into())
+                });
 
-                    if !parsed_parts.is_empty() {
-                        out.push(inspect_usb_partition_group(
-                            &disk_name,
-                            &primary_id,
-                            total_size_gb,
-                            &partition_style,
-                            &parsed_parts,
-                        ));
-                    }
+            // ALWAYS emit every physical USB pendrive, even if unformatted / RAW / 0 partitions!
+            let mut rep = inspect_usb_partition_group(
+                disk_num,
+                &disk_name,
+                &primary_id,
+                total_size_gb,
+                &partition_style,
+                &parsed_parts,
+            );
+            if parsed_parts.is_empty() {
+                rep.guide_title = format!(
+                    "{disk_name} ({total_size_gb:.1} GB) • Ready to Format & Flash"
+                );
+                rep.guide_steps = vec![
+                    format!("Physical USB Disk {} is plugged in ({:.1} GB), currently unformatted / has no Windows drive letter.", disk_num.unwrap_or(1), total_size_gb),
+                    "Confirm 'Yes, Use This Pendrive' and click 'Format USB Only' or 'Flash Ryoku Linux + OS-Bridge (1 Click)' to partition and install automatically!".into(),
+                ];
+            }
+            out.push(rep);
         }
     }
 
@@ -630,6 +689,7 @@ Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
                         0.0,
                     )];
                     out.push(inspect_usb_partition_group(
+                        None,
                         &label,
                         cols[0],
                         0.0,
@@ -762,6 +822,7 @@ mod tests {
         fs::write(part_e.join("EFI").join("BOOT").join("BOOTX64.EFI"), b"efi").unwrap();
 
         let rep = inspect_usb_partition_group(
+            Some(1),
             "SanDisk Cruzer Blade",
             "D:",
             57.3,
@@ -773,6 +834,7 @@ mod tests {
         );
 
         assert!(rep.uefi_bootable);
+        assert!(!rep.needs_format);
         assert_eq!(rep.boot_partition_id.as_deref(), Some("E:"));
         assert!(rep.legacy_warning.is_none());
         assert_eq!(rep.detected_os_icon, "windows");
@@ -780,6 +842,13 @@ mod tests {
         assert!(rep.detected_payload.unwrap().contains("Windows 11"));
         assert!(rep.created_by.unwrap().contains("UEFI:NTFS"));
         assert!(!rep.guide_steps.is_empty());
+
+        // Simulate unformatted / RAW pendrive with 0 partitions (always shown & selectable!)
+        let rep_raw = inspect_usb_partition_group(Some(2), "RAW USB Stick", "DISK:2", 57.3, "RAW", &[]);
+        assert!(rep_raw.needs_format);
+        assert_eq!(rep_raw.id, "DISK:2");
+        assert_eq!(rep_raw.disk_number, Some(2));
+        assert!(usb_matches_id(&rep_raw, "DISK:2"));
 
         // Simulate Ventoy + OSBridge attach bundle
         let part_v = base.join("part_v");
@@ -790,6 +859,7 @@ mod tests {
         fs::write(part_v.join("OSBridge").join("attach-linux.sh"), b"#!/bin/sh\n").unwrap();
 
         let rep_v = inspect_usb_partition_group(
+            Some(3),
             "Ventoy USB",
             "F:",
             64.0,

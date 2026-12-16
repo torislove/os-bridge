@@ -1,5 +1,5 @@
 use crate::efi::{is_dry_run, with_esp_root};
-use crate::usb_detector::inspect_usb_drives;
+use crate::usb_detector::{inspect_usb_drives, usb_matches_id};
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
@@ -129,10 +129,16 @@ pub fn bundle_os_bridge_on_usb(usb_id: &str) -> Result<String, String> {
     let drive = report
         .drives
         .iter()
-        .find(|d| d.id.eq_ignore_ascii_case(usb_id) || d.partitions_summary.contains(usb_id))
+        .find(|d| usb_matches_id(d, usb_id))
         .ok_or_else(|| {
             "Safety block: Target must be an attached removable USB pendrive.".to_string()
         })?;
+
+    if drive.needs_format || drive.id.starts_with("DISK:") {
+        return Err(
+            "This pendrive has no formatted partition yet — click 'Format USB Only' or 'Flash + OS-Bridge' first so Windows creates a GPT FAT32 partition.".into(),
+        );
+    }
 
     let target_dir = if is_dry_run() && drive.is_preview {
         let preview_dir = std::env::temp_dir().join("os-bridge-usb-preview").join("OSBridge");
@@ -201,19 +207,39 @@ fn is_valid_usb_confirm(phrase: &str) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn format_usb_via_diskpart(dl_clean: &str, volume_label: &str) -> Result<String, String> {
-    // Step 1: Strict hardware guard in PowerShell BEFORE generating diskpart script
+fn format_usb_via_diskpart(
+    dl_or_disk: &str,
+    disk_num_hint: Option<u32>,
+    volume_label: &str,
+) -> Result<String, String> {
+    // Step 1: Fast CIM hardware safety guard BEFORE generating diskpart script (works even with 0 partitions!)
+    let hint_num = disk_num_hint
+        .or_else(|| {
+            dl_or_disk
+                .trim()
+                .strip_prefix("DISK:")
+                .or_else(|| dl_or_disk.trim().strip_prefix("disk:"))
+                .and_then(|s| s.parse::<u32>().ok())
+        })
+        .unwrap_or(0);
     let resolve_ps = format!(
         r#"
-$part = Get-Partition -DriveLetter '{dl_clean}' -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $part) {{
-  $usb = Get-Disk | Where-Object {{ $_.BusType -eq 'USB' -and $_.Number -gt 0 }} | Select-Object -First 1
-  if (-not $usb) {{ throw "Could not find an attached USB pendrive for drive {dl_clean}:." }}
-  $disk = $usb
-}} else {{
-  $disk = Get-Disk -Number $part.DiskNumber -ErrorAction Stop
+$disk = $null
+if ({hint_num} -gt 0) {{
+  $disk = Get-CimInstance -Namespace root\Microsoft\Windows\Storage -ClassName MSFT_Disk | Where-Object {{ $_.Number -eq {hint_num} }} | Select-Object -First 1
 }}
-if ($disk.BusType -ne 'USB' -or $disk.Number -le 0 -or $disk.IsBoot -or $disk.IsSystem) {{
+if (-not $disk -and '{dl_or_disk}' -match '^[A-Za-z]$') {{
+  $part = Get-CimInstance -Namespace root\Microsoft\Windows\Storage -ClassName MSFT_Partition | Where-Object {{ $_.DriveLetter -eq '{dl_or_disk}' }} | Select-Object -First 1
+  if ($part) {{
+    $disk = Get-CimInstance -Namespace root\Microsoft\Windows\Storage -ClassName MSFT_Disk | Where-Object {{ $_.Number -eq $part.DiskNumber }} | Select-Object -First 1
+  }}
+}}
+if (-not $disk) {{
+  $disk = Get-CimInstance -Namespace root\Microsoft\Windows\Storage -ClassName MSFT_Disk | Where-Object {{ $_.BusType -eq 7 }} | Select-Object -First 1
+}}
+if (-not $disk) {{ throw "Could not locate attached USB pendrive ({dl_or_disk})." }}
+$isUsbBus = ($disk.BusType -eq 7) -or ($disk.FriendlyName -match 'USB|Flash|SanDisk|Kingston|Cruzer|PNY|Lexar')
+if (-not $isUsbBus -or $disk.Number -le 0 -or $disk.IsBoot -or $disk.IsSystem) {{
   throw "Safety Refusal: Disk $($disk.Number) ($($disk.FriendlyName)) is NOT a safe removable USB pendrive!"
 }}
 $sizeMb = if ($disk.Size -gt ([int64]31 * 1GB)) {{ 30720 }} else {{ 0 }}
@@ -223,7 +249,7 @@ $sizeMb = if ($disk.Size -gt ([int64]31 * 1GB)) {{ 30720 }} else {{ 0 }}
     let resolved = crate::cmd_exec::run_hidden_powershell(&resolve_ps, 25000)?;
     if !resolved.success {
         return Err(format!(
-            "Could not verify USB disk for {dl_clean}: {}",
+            "Could not verify USB disk for {dl_or_disk}: {}",
             resolved.stderr.trim()
         ));
     }
@@ -339,7 +365,7 @@ if ($part.DriveLetter) {{ "$($part.DriveLetter):" }}
         .map(str::trim)
         .filter(|s| s.len() == 2 && s.ends_with(':'))
         .map(str::to_string)
-        .unwrap_or_else(|| format!("{dl_clean}:"));
+        .unwrap_or_else(|| format!("{}:", dl_or_disk.trim_end_matches(':')));
 
     Ok(new_letter)
 }
@@ -358,7 +384,7 @@ pub fn format_usb_for_linux(usb_id: &str, confirm_phrase: &str) -> Result<String
     let drive = report
         .drives
         .iter()
-        .find(|d| d.id.eq_ignore_ascii_case(usb_id) || d.partitions_summary.contains(usb_id))
+        .find(|d| usb_matches_id(d, usb_id))
         .ok_or_else(|| {
             "Safety block: Target drive is not an attached removable USB pendrive. Internal SSDs are locked safe.".to_string()
         })?;
@@ -373,7 +399,7 @@ pub fn format_usb_for_linux(usb_id: &str, confirm_phrase: &str) -> Result<String
     #[cfg(target_os = "windows")]
     {
         let dl_clean = drive.id.trim_end_matches('\\').trim_end_matches(':');
-        let new_letter = format_usb_via_diskpart(dl_clean, "OSBRIDGEUSB")
+        let new_letter = format_usb_via_diskpart(dl_clean, drive.disk_number, "OSBRIDGEUSB")
             .map_err(|e| format!("Could not format USB '{}': {e}", drive.label))?;
         let bundle_msg = bundle_os_bridge_on_usb(&new_letter)
             .unwrap_or_else(|e| format!("Formatted OK (bundle note: {e})"));
@@ -431,7 +457,7 @@ pub fn flash_iso_to_usb(
     let drive = report
         .drives
         .iter()
-        .find(|d| d.id.eq_ignore_ascii_case(usb_id) || d.partitions_summary.contains(usb_id))
+        .find(|d| usb_matches_id(d, usb_id))
         .ok_or_else(|| {
             "Safety block: Target drive is not an attached removable USB pendrive. Internal SSDs are protected.".to_string()
         })?;
@@ -513,7 +539,7 @@ $maxName = if ($maxFile) {{ $maxFile.Name }} else {{ "" }}
         );
 
         let dl_clean = drive.id.trim_end_matches('\\').trim_end_matches(':');
-        let new_usb_dl = match format_usb_via_diskpart(dl_clean, &clean_label) {
+        let new_usb_dl = match format_usb_via_diskpart(dl_clean, drive.disk_number, &clean_label) {
             Ok(letter) => letter,
             Err(err) => {
                 let _ = crate::cmd_exec::run_hidden_powershell(

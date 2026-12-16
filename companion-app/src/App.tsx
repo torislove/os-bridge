@@ -120,6 +120,8 @@ function MacOsStyleSwitcher() {
   const [installerInitialDistro, setInstallerInitialDistro] = useState("ryoku");
   const [sameOsPopupUsb, setSameOsPopupUsb] = useState<string | null>(null);
   const [sameOsUsbSnapshot, setSameOsUsbSnapshot] = useState<UsbDriveReport | null>(null);
+  const [selectedTabUsbId, setSelectedTabUsbId] = useState<string | null>(null);
+  const [confirmedTabUsbId, setConfirmedTabUsbId] = useState<string | null>(null);
   const [dismissedSameOsIds, setDismissedSameOsIds] = useState<string[]>([]);
   const [ccOpen, setCcOpen] = useState(false);
   const [ccTab, setCcTab] = useState<ControlCenterTab>("wifi");
@@ -876,10 +878,62 @@ function MacOsStyleSwitcher() {
 
                   {usbReport && usbReport.drives.length > 0 ? (
                     <div className="space-y-3">
-                      {usbReport.drives.map((usb) => (
+                      {(() => {
+                        const activeTabUsb =
+                          usbReport.drives.find((x) => x.id === selectedTabUsbId) ??
+                          usbReport.drives[0];
+                        const confirmed = confirmedTabUsbId === activeTabUsb.id;
+                        return (
+                          <div
+                            className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border p-3.5 text-xs ${
+                              confirmed
+                                ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-100"
+                                : "border-amber-400/45 bg-amber-500/10 text-amber-100"
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="font-bold text-white">
+                                {confirmed
+                                  ? `Using Pendrive ✓ — ${activeTabUsb.label} (${activeTabUsb.size_gb.toFixed(1)} GB)`
+                                  : "Is this the pendrive you want to use?"}
+                              </div>
+                              <p className="mt-0.5 text-[11px] opacity-90">
+                                <strong>{activeTabUsb.label}</strong> •{" "}
+                                {activeTabUsb.size_gb.toFixed(1)} GB •{" "}
+                                {activeTabUsb.disk_number
+                                  ? `USB Disk ${activeTabUsb.disk_number}`
+                                  : activeTabUsb.id}{" "}
+                                ({activeTabUsb.partitions_summary})
+                              </p>
+                            </div>
+                            {!confirmed ? (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmedTabUsbId(activeTabUsb.id)}
+                                className="shrink-0 rounded-full bg-emerald-400 px-4 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-emerald-300"
+                              >
+                                Yes, Use This Pendrive ✓
+                              </button>
+                            ) : (
+                              <span className="shrink-0 rounded-full bg-emerald-500/25 px-3 py-1 text-[11px] font-semibold text-emerald-200">
+                                Active Target ✓
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
+
+                      {usbReport.drives.map((usb) => {
+                        const isPicked = (selectedTabUsbId ?? usbReport.drives[0]?.id) === usb.id;
+                        return (
                         <div
                           key={usb.id}
-                          className="rounded-2xl border border-emerald-400/35 bg-slate-950/55 p-4 space-y-2.5"
+                          onClick={() => setSelectedTabUsbId(usb.id)}
+                          className={`cursor-pointer rounded-2xl border p-4 space-y-2.5 transition ${
+                            isPicked
+                              ? "border-emerald-400/55 bg-slate-950/75 ring-1 ring-emerald-400/25"
+                              : "border-white/15 bg-slate-950/55 hover:border-white/30"
+                          }`}
                         >
                           <div className="flex flex-wrap items-center justify-between gap-3">
                             <div className="flex items-center gap-3.5">
@@ -887,11 +941,21 @@ function MacOsStyleSwitcher() {
                                 icon={usb.detected_os_icon}
                                 osId={usb.detected_os_id ?? usb.detected_os_icon}
                                 size={64}
-                                active={usb.uefi_bootable}
+                                active={usb.uefi_bootable || isPicked}
                               />
                               <div>
                                 <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-white">
                                   <span>{usb.guide_title}</span>
+                                  {isPicked && (
+                                    <span className="rounded-full bg-sky-500/20 px-2.5 py-0.5 text-[10px] text-sky-300">
+                                      Selected
+                                    </span>
+                                  )}
+                                  {usb.needs_format && (
+                                    <span className="rounded-full bg-amber-500/20 px-2.5 py-0.5 text-[10px] text-amber-300">
+                                      Needs Format
+                                    </span>
+                                  )}
                                   {usb.uefi_bootable && (
                                     <span className="rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[10px] text-emerald-300">
                                       Bootable Ready ✓
@@ -916,29 +980,31 @@ function MacOsStyleSwitcher() {
                             ))}
                           </ul>
 
-                          <div className="flex flex-wrap gap-2 pt-1">
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={async () => {
-                                setBusy(true);
-                                try {
-                                  const msg = await bundleOsBridgeOnUsb(usb.id);
-                                  setFeedback(msg);
-                                  await refreshAll();
-                                } catch (e) {
-                                  setFeedback(String(e));
-                                } finally {
-                                  setBusy(false);
-                                }
-                              }}
-                              className="inline-flex items-center gap-1.5 rounded-full bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
-                            >
-                              <Sparkles className="h-3.5 w-3.5" />
-                              {usb.os_bridge_bundled
-                                ? "Update OS-Bridge Inside Pendrive"
-                                : "Put OS-Bridge on This Pendrive"}
-                            </button>
+                          <div className="flex flex-wrap gap-2 pt-1" onClick={(e) => e.stopPropagation()}>
+                            {!usb.needs_format && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  try {
+                                    const msg = await bundleOsBridgeOnUsb(usb.id);
+                                    setFeedback(msg);
+                                    await refreshAll();
+                                  } catch (e) {
+                                    setFeedback(String(e));
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-full bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                              >
+                                <Sparkles className="h-3.5 w-3.5" />
+                                {usb.os_bridge_bundled
+                                  ? "Update OS-Bridge Inside Pendrive"
+                                  : "Put OS-Bridge on This Pendrive"}
+                              </button>
+                            )}
 
                             {usb.uefi_bootable && (
                               <button
@@ -966,12 +1032,12 @@ function MacOsStyleSwitcher() {
                               type="button"
                               onClick={() => {
                                 setInstallerInitialDistro("ryoku");
-                                setInstallerInitialStep(1);
+                                setInstallerInitialStep(2);
                                 setInstallerOpen(true);
                               }}
-                              className="rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/15"
+                              className="rounded-full bg-emerald-400 px-4 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-300"
                             >
-                              Download Ryoku / Linux &amp; Format USB
+                              Format &amp; Flash Ryoku / Linux
                             </button>
 
                             {usb.detected_os_family ===
@@ -991,7 +1057,8 @@ function MacOsStyleSwitcher() {
                             )}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <div className="rounded-2xl border border-dashed border-white/15 p-5 text-center text-xs text-slate-400">

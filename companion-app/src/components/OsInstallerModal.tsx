@@ -77,6 +77,8 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
   const [confirmShrinkOpen, setConfirmShrinkOpen] = useState(false);
   const [formatTargetId, setFormatTargetId] = useState<string | null>(null);
   const [flashTargetId, setFlashTargetId] = useState<string | null>(null);
+  const [selectedUsbId, setSelectedUsbId] = useState<string | null>(null);
+  const [confirmedUsbId, setConfirmedUsbId] = useState<string | null>(null);
   const [flashProgress, setFlashProgress] = useState<UsbFlashProgress | null>(null);
   const [bitlockerKeyText, setBitlockerKeyText] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -104,6 +106,10 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
       ]);
       setCatalog(cat);
       setUsbReport(usb);
+      setSelectedUsbId((prev) => {
+        if (prev && usb.drives.some((d) => d.id === prev)) return prev;
+        return usb.drives[0]?.id ?? null;
+      });
       setDiskLayout(disk);
       setTargetDrive(disk.resizable_drive);
       setShrinkGb((prev) =>
@@ -553,10 +559,60 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
 
                 {usbReport?.drives.length ? (
                   <div className="space-y-3">
-                    {usbReport.drives.map((d) => (
+                    {(() => {
+                      const activeUsb =
+                        usbReport.drives.find((x) => x.id === selectedUsbId) ??
+                        usbReport.drives[0];
+                      const isConfirmed = confirmedUsbId === activeUsb.id;
+                      return (
+                        <div
+                          className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border p-3.5 text-xs ${
+                            isConfirmed
+                              ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-100"
+                              : "border-amber-400/45 bg-amber-500/10 text-amber-100"
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="font-bold text-white">
+                              {isConfirmed
+                                ? `Confirmed Pendrive ✓ — ${activeUsb.label} (${activeUsb.size_gb.toFixed(1)} GB)`
+                                : "Is this the pendrive you want to use?"}
+                            </div>
+                            <p className="mt-0.5 text-[11px] opacity-90">
+                              Selected: <strong>{activeUsb.label}</strong> •{" "}
+                              {activeUsb.size_gb.toFixed(1)} GB •{" "}
+                              {activeUsb.disk_number ? `USB Disk ${activeUsb.disk_number}` : activeUsb.id} (
+                              {activeUsb.partitions_summary})
+                            </p>
+                          </div>
+                          {!isConfirmed ? (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmedUsbId(activeUsb.id)}
+                              className="shrink-0 rounded-full bg-emerald-400 px-4 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-emerald-300"
+                            >
+                              Yes, Use This Pendrive ✓
+                            </button>
+                          ) : (
+                            <span className="shrink-0 rounded-full bg-emerald-500/25 px-3 py-1 text-[11px] font-semibold text-emerald-200">
+                              Ready to Flash / Format ✓
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {usbReport.drives.map((d) => {
+                      const isSelected = (selectedUsbId ?? usbReport.drives[0]?.id) === d.id;
+                      return (
                       <div
                         key={d.id}
-                        className="rounded-2xl border border-white/15 bg-slate-950/60 p-3.5 space-y-2.5"
+                        onClick={() => setSelectedUsbId(d.id)}
+                        className={`cursor-pointer rounded-2xl border p-3.5 space-y-2.5 transition ${
+                          isSelected
+                            ? "border-sky-400/60 bg-slate-950/80 ring-1 ring-sky-400/30"
+                            : "border-white/15 bg-slate-950/60 hover:border-white/30"
+                        }`}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-3">
                           <div className="flex items-center gap-3">
@@ -564,13 +620,23 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                               icon={d.detected_os_icon}
                               osId={d.detected_os_id ?? d.detected_os_icon}
                               size={52}
-                              active={d.uefi_bootable}
+                              active={d.uefi_bootable || isSelected}
                             />
                             <div>
                               <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-white">
                                 <span>
                                   {d.label} ({d.size_gb.toFixed(1)} GB • {d.partition_style})
                                 </span>
+                                {isSelected && (
+                                  <span className="rounded-full bg-sky-500/25 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
+                                    Selected
+                                  </span>
+                                )}
+                                {d.needs_format && (
+                                  <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                                    Needs Format (RAW)
+                                  </span>
+                                )}
                                 {d.uefi_bootable && (
                                   <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
                                     Bootable Ready ✓
@@ -578,7 +644,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                                 )}
                               </div>
                               <div className="mt-0.5 text-[11px] text-sky-300">
-                                {d.detected_payload ?? "Clean / standard USB storage"}
+                                {d.detected_payload ?? (d.needs_format ? "Empty / unformatted USB — ready for 1-click Format & Flash" : "Clean / standard USB storage")}
                                 {d.os_bridge_bundled && " • OS-Bridge Inside USB ✓"}
                               </div>
                               <div className="mt-0.5 text-[10px] text-slate-400">
@@ -587,7 +653,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                             </div>
                           </div>
 
-                          <div className="flex flex-wrap gap-1.5">
+                          <div className="flex flex-wrap gap-1.5" onClick={(e) => e.stopPropagation()}>
                             {isoPath && (
                               <button
                                 type="button"
@@ -615,25 +681,27 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                               Format USB Only
                             </button>
 
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={async () => {
-                                setBusy(true);
-                                try {
-                                  const msg = await bundleOsBridgeOnUsb(d.id);
-                                  showSuccess(msg);
-                                  await loadAll(targetDrive);
-                                } catch (e) {
-                                  showError(e);
-                                } finally {
-                                  setBusy(false);
-                                }
-                              }}
-                              className="rounded-full border border-white/15 bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-white/15"
-                            >
-                              Put OS-Bridge on USB
-                            </button>
+                            {!d.needs_format && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  try {
+                                    const msg = await bundleOsBridgeOnUsb(d.id);
+                                    showSuccess(msg);
+                                    await loadAll(targetDrive);
+                                  } catch (e) {
+                                    showError(e);
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                                className="rounded-full border border-white/15 bg-white/[0.06] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-white/15"
+                              >
+                                Put OS-Bridge on USB
+                              </button>
+                            )}
 
                             {d.uefi_bootable && (
                               <button
@@ -742,7 +810,8 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                           </div>
                         )}
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : (
                   <div className="rounded-xl border border-dashed border-white/15 p-4 text-center text-xs text-slate-400">
