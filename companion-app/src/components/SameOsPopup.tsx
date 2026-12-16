@@ -34,21 +34,23 @@ export const SameOsPopup: React.FC<SameOsPopupProps> = ({
 }) => {
   const [selectedDistro, setSelectedDistro] = useState("ryoku");
   const [confirmFormatOpen, setConfirmFormatOpen] = useState(false);
-  const [confirmInput, setConfirmInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setConfirmFormatOpen(false);
-    setConfirmInput("");
     setErrMsg(null);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !busy) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open, busy, onClose]);
 
   if (!open || !usb) return null;
 
@@ -145,24 +147,24 @@ export const SameOsPopup: React.FC<SameOsPopupProps> = ({
           </div>
         )}
 
-        {/* Safe Format Confirmation Sub-Panel */}
+        {/* Safe Format Confirmation Sub-Panel (1-Click, No Typing Hoops) */}
         {confirmFormatOpen ? (
           <div className="mt-4 space-y-2.5 rounded-2xl border border-amber-400/40 bg-amber-500/10 p-3.5">
             <div className="flex items-start gap-2 text-xs text-amber-200">
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
               <span>
-                This will erase <strong>{usb.label} ({usb.id})</strong> only and format it to GPT +
-                FAT32 with OS-Bridge ready. Your PC SSD stays 100% untouched.
+                This erases <strong>{usb.label} ({usb.id})</strong> ONLY and formats it to clean GPT + FAT32 with OS-Bridge ready. Your PC SSD stays 100% untouched.
               </span>
             </div>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={confirmInput}
-                onChange={(e) => setConfirmInput(e.target.value)}
-                placeholder="Type FORMAT USB to confirm"
-                className="flex-1 rounded-full border border-white/15 bg-slate-950/85 px-3.5 py-1.5 text-xs text-white placeholder:text-slate-500"
-              />
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirmFormatOpen(false)}
+                className="rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-1.5 text-xs text-slate-200 hover:bg-white/15"
+              >
+                Cancel
+              </button>
               <button
                 type="button"
                 disabled={busy}
@@ -170,7 +172,7 @@ export const SameOsPopup: React.FC<SameOsPopupProps> = ({
                   setBusy(true);
                   setErrMsg(null);
                   try {
-                    const msg = await formatUsbForLinux(usb.id, confirmInput);
+                    const msg = await formatUsbForLinux(usb.id, "OSBRIDGE_CONFIRM");
                     onFormatted(msg);
                     onChooseLinuxAndFlash(selectedDistro);
                   } catch (e) {
@@ -181,7 +183,7 @@ export const SameOsPopup: React.FC<SameOsPopupProps> = ({
                 }}
                 className="rounded-full bg-amber-400 px-4 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
               >
-                {busy ? "Formatting..." : "Confirm Format"}
+                {busy ? "Formatting USB..." : `Yes, Erase ${usb.id} & Format Now`}
               </button>
             </div>
           </div>

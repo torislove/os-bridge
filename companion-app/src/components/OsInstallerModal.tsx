@@ -75,13 +75,12 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
   const [shrinkPlan, setShrinkPlan] = useState<ShrinkPreviewPlan | null>(null);
   const [confirmShrinkText, setConfirmShrinkText] = useState("");
   const [formatTargetId, setFormatTargetId] = useState<string | null>(null);
-  const [formatConfirmText, setFormatConfirmText] = useState("");
   const [flashTargetId, setFlashTargetId] = useState<string | null>(null);
-  const [flashConfirmText, setFlashConfirmText] = useState("");
   const [flashProgress, setFlashProgress] = useState<UsbFlashProgress | null>(null);
   const [bitlockerKeyText, setBitlockerKeyText] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const wasOpenRef = React.useRef(false);
 
   const loadAll = useCallback(async (driveOverride?: string) => {
     try {
@@ -105,9 +104,17 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
-    setStep(initialStep);
-    if (initialDistroId) setSelectedOsId(initialDistroId);
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      setStep(initialStep);
+      if (initialDistroId) setSelectedOsId(initialDistroId);
+      setFlashTargetId(null);
+      setFormatTargetId(null);
+    }
     void loadAll();
   }, [open, initialStep, initialDistroId, loadAll]);
 
@@ -565,7 +572,6 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                                 onClick={() => {
                                   setFlashTargetId(flashTargetId === d.id ? null : d.id);
                                   setFormatTargetId(null);
-                                  setFlashConfirmText("");
                                 }}
                                 className="inline-flex items-center gap-1 rounded-full bg-emerald-400 px-3.5 py-1.5 text-[11px] font-bold text-slate-950 shadow hover:bg-emerald-300"
                               >
@@ -580,7 +586,6 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                               onClick={() => {
                                 setFormatTargetId(formatTargetId === d.id ? null : d.id);
                                 setFlashTargetId(null);
-                                setFormatConfirmText("");
                               }}
                               className="rounded-full border border-amber-400/40 bg-amber-500/15 px-3 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
                             >
@@ -634,17 +639,18 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                         {flashTargetId === d.id && (
                           <div className="space-y-2 rounded-xl border border-emerald-400/40 bg-emerald-500/10 p-3 text-xs">
                             <div className="text-emerald-100">
-                              Built-in Flasher: Will erase <strong>{d.label} ({d.id})</strong> only, format GPT FAT32, copy{" "}
-                              <strong>{selectedOs.name}</strong> boot files, and put OS-Bridge EFI inside!
+                              OS-Bridge Built-in Flasher: Will erase <strong>{d.label} ({d.id})</strong> ONLY, format GPT FAT32, write{" "}
+                              <strong>{selectedOs.name}</strong> boot files, and bundle OS-Bridge EFI inside (PC SSD untouched).
                             </div>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <input
-                                type="text"
-                                value={flashConfirmText}
-                                onChange={(e) => setFlashConfirmText(e.target.value)}
-                                placeholder={`Type FLASH USB to flash ${d.id}`}
-                                className="flex-1 rounded-full border border-white/15 bg-slate-950/85 px-3 py-1.5 text-xs text-white"
-                              />
+                            <div className="flex flex-wrap items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => setFlashTargetId(null)}
+                                className="rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-1.5 text-xs text-slate-200 hover:bg-white/15"
+                              >
+                                Cancel
+                              </button>
                               <button
                                 type="button"
                                 disabled={busy}
@@ -657,7 +663,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                                     message: `Preparing ${d.label} (${d.id})...`,
                                   });
                                   try {
-                                    const msg = await flashIsoToUsb(d.id, isoPath, flashConfirmText);
+                                    const msg = await flashIsoToUsb(d.id, isoPath, "OSBRIDGE_CONFIRM");
                                     setStatusMsg(msg);
                                     setFlashTargetId(null);
                                     await loadAll(targetDrive);
@@ -669,41 +675,47 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                                 }}
                                 className="rounded-full bg-emerald-400 px-4 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-300"
                               >
-                                {busy ? "Flashing..." : "Confirm & Flash Now"}
+                                {busy ? "Flashing USB..." : `Yes, Erase ${d.id} & Flash ${selectedOs.name}`}
                               </button>
                             </div>
                           </div>
                         )}
 
                         {formatTargetId === d.id && (
-                          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-400/35 bg-amber-500/10 p-2.5">
-                            <input
-                              type="text"
-                              value={formatConfirmText}
-                              onChange={(e) => setFormatConfirmText(e.target.value)}
-                              placeholder={`Type FORMAT USB to format ${d.id} safely`}
-                              className="flex-1 rounded-full border border-white/15 bg-slate-950/85 px-3 py-1.5 text-xs text-white"
-                            />
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={async () => {
-                                setBusy(true);
-                                try {
-                                  const msg = await formatUsbForLinux(d.id, formatConfirmText);
-                                  setStatusMsg(msg);
-                                  setFormatTargetId(null);
-                                  await loadAll(targetDrive);
-                                } catch (e) {
-                                  setStatusMsg(String(e));
-                                } finally {
-                                  setBusy(false);
-                                }
-                              }}
-                              className="rounded-full bg-amber-400 px-4 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-300"
-                            >
-                              Format to GPT FAT32
-                            </button>
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/35 bg-amber-500/10 p-3 text-xs">
+                            <span className="text-amber-100">
+                              Erase <strong>{d.label} ({d.id})</strong> ONLY and format to clean GPT FAT32 + OS-Bridge?
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => setFormatTargetId(null)}
+                                className="rounded-full border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs text-slate-200 hover:bg-white/15"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  try {
+                                    const msg = await formatUsbForLinux(d.id, "OSBRIDGE_CONFIRM");
+                                    setStatusMsg(msg);
+                                    setFormatTargetId(null);
+                                    await loadAll(targetDrive);
+                                  } catch (e) {
+                                    setStatusMsg(String(e));
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                                className="rounded-full bg-amber-400 px-4 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-300"
+                              >
+                                {busy ? "Formatting..." : `Yes, Format ${d.id} to GPT FAT32`}
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>

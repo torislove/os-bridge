@@ -676,7 +676,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
                       >
                         <Play className="h-3.5 w-3.5" />
-                        Reactivate OS-Bridge
+                        Switch Back to OS-Bridge Menu
                       </button>
                     ) : (
                       <>
@@ -686,7 +686,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/5 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-white/10"
                         >
                           <CheckCircle2 className="h-3 w-3 text-emerald-400" />
-                          {efiStatus?.bridge_installed ? "Verify Setup" : "Install & Backup"}
+                          {efiStatus?.bridge_installed && efiStatus?.nvram_entry_active
+                            ? "Verify Boot Menu (#1)"
+                            : "Activate OS-Bridge Menu (#1)"}
                         </button>
                         <button
                           type="button"
@@ -694,12 +696,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
                         >
                           <PauseCircle className="h-3 w-3" />
-                          Deactivate Safely
+                          Return to Windows Primary
                         </button>
                       </>
                     )}
                   </div>
                 </div>
+                {efiStatus?.secure_boot_enabled && !efiStatus?.deactivated && (
+                  <p className="mt-2 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                    Secure Boot is currently ON — turn Secure Boot OFF once in BIOS/UEFI so OS-Bridge Menu &amp; Linux ISOs boot cleanly instead of jumping directly to Windows.
+                  </p>
+                )}
               </div>
 
               {/* Safe USB Installer Wizard */}

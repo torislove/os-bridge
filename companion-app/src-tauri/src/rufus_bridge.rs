@@ -192,13 +192,134 @@ pub fn bundle_os_bridge_on_usb(usb_id: &str) -> Result<String, String> {
     ))
 }
 
+fn is_valid_usb_confirm(phrase: &str) -> bool {
+    let trimmed = phrase.trim();
+    trimmed.eq_ignore_ascii_case("FORMAT USB")
+        || trimmed.eq_ignore_ascii_case("FLASH USB")
+        || trimmed.eq_ignore_ascii_case("CONFIRM")
+        || trimmed.eq_ignore_ascii_case("OSBRIDGE_CONFIRM")
+}
+
+#[cfg(target_os = "windows")]
+fn format_usb_via_diskpart(dl_clean: &str, volume_label: &str) -> Result<String, String> {
+    // Step 1: Strict hardware guard in PowerShell BEFORE generating diskpart script
+    let resolve_ps = format!(
+        r#"
+$part = Get-Partition -DriveLetter '{dl_clean}' -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $part) {{
+  $usb = Get-Disk | Where-Object {{ $_.BusType -eq 'USB' -and $_.Number -gt 0 }} | Select-Object -First 1
+  if (-not $usb) {{ throw "Could not find an attached USB pendrive for drive {dl_clean}:." }}
+  $disk = $usb
+}} else {{
+  $disk = Get-Disk -Number $part.DiskNumber -ErrorAction Stop
+}}
+if ($disk.BusType -ne 'USB' -or $disk.Number -le 0 -or $disk.IsBoot -or $disk.IsSystem) {{
+  throw "Safety Refusal: Disk $($disk.Number) ($($disk.FriendlyName)) is NOT a safe removable USB pendrive!"
+}}
+$sizeMb = if ($disk.Size -gt ([int64]31 * 1GB)) {{ 30720 }} else {{ 0 }}
+"$($disk.Number)|$sizeMb|$($disk.FriendlyName)"
+"#
+    );
+    let resolved = crate::cmd_exec::run_hidden_powershell(&resolve_ps, 12000)?;
+    if !resolved.success {
+        return Err(format!(
+            "Could not verify USB disk for {dl_clean}: {}",
+            resolved.stderr.trim()
+        ));
+    }
+    let line = resolved.stdout.lines().last().unwrap_or("").trim();
+    let cols: Vec<&str> = line.split('|').collect();
+    let disk_num: u32 = cols
+        .first()
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("Safety refusal: invalid USB disk number parsed from '{line}'."))?;
+    let size_mb: u64 = cols.get(1).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+
+    // Step 2: Run diskpart cleanly to release dual-partition/Explorer/AV locks (offline -> online -> clean)
+    let create_part_cmd = if size_mb > 0 {
+        format!("create partition primary size={size_mb}")
+    } else {
+        "create partition primary".to_string()
+    };
+    let dp_script = format!(
+        "select disk {disk_num}\r\nattributes disk clear readonly\r\noffline disk\r\nonline disk\r\nclean\r\nconvert gpt\r\n{create_part_cmd}\r\nformat fs=fat32 quick label={volume_label}\r\nassign\r\nexit\r\n"
+    );
+    let dp_path = std::env::temp_dir().join(format!("osbridge_dp_{}.txt", std::process::id()));
+    fs::write(&dp_path, dp_script)
+        .map_err(|e| format!("Failed to prepare USB format script: {e}"))?;
+
+    let dp_path_str = dp_path.display().to_string();
+    let dp_out = crate::cmd_exec::run_hidden_with_timeout("diskpart", &["/s", &dp_path_str], 45000);
+    let _ = fs::remove_file(&dp_path);
+
+    let dp_res = dp_out?;
+    if !dp_res.success {
+        // Retry once via PowerShell Clear-Disk + Format-Volume in case diskpart exited cleanly mid-assign
+        let fallback_ps = format!(
+            r#"
+$disk = Get-Disk -Number {disk_num} -ErrorAction Stop
+if ($disk.BusType -ne 'USB' -or $disk.Number -le 0) {{ throw "Safety Refusal: Not USB!" }}
+Set-Disk -Number $disk.Number -IsReadOnly $false -ErrorAction SilentlyContinue
+Clear-Disk -Number $disk.Number -RemoveData -RemoveOEM -Confirm:$false -ErrorAction Stop
+Initialize-Disk -Number $disk.Number -PartitionStyle GPT -ErrorAction Stop
+$maxFatBytes = [int64]31 * 1GB
+if ($disk.Size -gt $maxFatBytes) {{
+  $p = New-Partition -DiskNumber $disk.Number -Size $maxFatBytes -AssignDriveLetter
+}} else {{
+  $p = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
+}}
+Format-Volume -Partition $p -FileSystem FAT32 -NewFileSystemLabel '{volume_label}' -Confirm:$false | Out-Null
+"$($p.DriveLetter):"
+"#
+        );
+        let fb = crate::cmd_exec::run_hidden_powershell(&fallback_ps, 35000)?;
+        if !fb.success {
+            return Err(format!(
+                "USB format failed cleanly without altering your PC SSD ({} {}). Close any File Explorer windows open on that USB drive and retry.",
+                dp_res.stdout.trim(),
+                fb.stderr.trim()
+            ));
+        }
+        if let Some(letter) = fb.stdout.lines().last().map(str::trim).filter(|s| s.ends_with(':')) {
+            return Ok(letter.to_string());
+        }
+    }
+
+    // Step 3: Read or assign drive letter for newly formatted GPT FAT32 partition
+    let letter_ps = format!(
+        r#"
+Start-Sleep -Milliseconds 900
+Update-Disk -Number {disk_num} -ErrorAction SilentlyContinue
+$part = Get-Partition -DiskNumber {disk_num} -ErrorAction SilentlyContinue | Where-Object {{ $_.Type -ne 'Reserved' }} | Select-Object -First 1
+if ($part -and -not $part.DriveLetter) {{
+  $part | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 500
+  $part = Get-Partition -DiskNumber {disk_num} -PartitionNumber $part.PartitionNumber
+}}
+if ($part.DriveLetter) {{ "$($part.DriveLetter):" }}
+"#
+    );
+    let letter_out = crate::cmd_exec::run_hidden_powershell(&letter_ps, 12000)?;
+    let new_letter = letter_out
+        .stdout
+        .lines()
+        .last()
+        .map(str::trim)
+        .filter(|s| s.len() == 2 && s.ends_with(':'))
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{dl_clean}:"));
+
+    Ok(new_letter)
+}
+
 /// Safely wipes & formats ONLY a verified physical USB pendrive (`BusType == "USB"`) into a clean
 /// GPT + FAT32 UEFI-ready Linux drive (`<= 31 GB` partition so Windows FAT32 format always works),
 /// then bundles OS-Bridge (`uefi-bridge.efi`, `attach-linux.sh`, guide) onto it.
 pub fn format_usb_for_linux(usb_id: &str, confirm_phrase: &str) -> Result<String, String> {
-    if !confirm_phrase.trim().eq_ignore_ascii_case("FORMAT USB") {
+    if !is_valid_usb_confirm(confirm_phrase) {
         return Err(
-            "Type 'FORMAT USB' to confirm formatting this removable USB pendrive (all existing files on this pendrive will be erased).".into(),
+            "Confirmation required before formatting this removable USB pendrive (all files on the pendrive will be erased).".into(),
         );
     }
 
@@ -221,40 +342,13 @@ pub fn format_usb_for_linux(usb_id: &str, confirm_phrase: &str) -> Result<String
     #[cfg(target_os = "windows")]
     {
         let dl_clean = drive.id.trim_end_matches('\\').trim_end_matches(':');
-        // Double-safety check inside PowerShell: locate physical disk ONLY if BusType -eq 'USB'
-        let ps = format!(
-            r#"
-$part = Get-Partition -DriveLetter '{dl_clean}' -ErrorAction Stop | Select-Object -First 1
-$disk = Get-Disk -Number $part.DiskNumber -ErrorAction Stop
-if ($disk.BusType -ne 'USB') {{ throw "Safety Refusal: Disk $($disk.Number) ($($disk.FriendlyName)) is NOT a USB bus device!" }}
-Set-Disk -Number $disk.Number -IsReadOnly $false -ErrorAction SilentlyContinue
-Clear-Disk -Number $disk.Number -RemoveData -RemoveOEM -Confirm:$false
-Initialize-Disk -Number $disk.Number -PartitionStyle GPT
-$maxFatBytes = [int64]31 * 1GB
-if ($disk.Size -gt $maxFatBytes) {{
-  $newPart = New-Partition -DiskNumber $disk.Number -Size $maxFatBytes -AssignDriveLetter
-}} else {{
-  $newPart = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
-}}
-Format-Volume -Partition $newPart -FileSystem FAT32 -NewFileSystemLabel 'OSBRIDGE_USB' -Confirm:$false | Out-Null
-"$($newPart.DriveLetter):"
-"#
-        );
-        let out = crate::cmd_exec::run_hidden_powershell(&ps, 30000)?;
-        if !out.success {
-            return Err(format!(
-                "Could not format USB '{}': {}. Check Admin permissions or close Explorer windows using that USB.",
-                drive.label,
-                out.stderr.trim()
-            ));
-        }
-
-        let new_letter = out.stdout.lines().last().map(str::trim).unwrap_or(&drive.id).to_string();
+        let new_letter = format_usb_via_diskpart(dl_clean, "OSBRIDGE_USB")
+            .map_err(|e| format!("Could not format USB '{}': {e}", drive.label))?;
         let bundle_msg = bundle_os_bridge_on_usb(&new_letter)
             .unwrap_or_else(|e| format!("Formatted OK (bundle note: {e})"));
 
         return Ok(format!(
-            "Formatted '{}' cleanly to GPT + FAT32 on {new_letter}! {bundle_msg} Now use OS-Bridge's 'Flash + OS-Bridge (1 Click)' button with your Ryoku/Ubuntu ISO to make it bootable.",
+            "Formatted '{}' cleanly to GPT + FAT32 on {new_letter}! {bundle_msg} Ready to flash your Linux ISO in Step 2.",
             drive.label
         ));
     }
@@ -273,13 +367,9 @@ pub fn flash_iso_to_usb(
     iso_path: &str,
     confirm_phrase: &str,
 ) -> Result<String, String> {
-    let clean_confirm = confirm_phrase.trim();
-    if !clean_confirm.eq_ignore_ascii_case("FLASH USB")
-        && !clean_confirm.eq_ignore_ascii_case("FORMAT USB")
-    {
+    if !is_valid_usb_confirm(confirm_phrase) {
         return Err(
-            "Type 'FLASH USB' to confirm formatting this pendrive and flashing your Linux ISO onto it."
-                .into(),
+            "Confirmation required before erasing and flashing this removable pendrive.".into(),
         );
     }
 
@@ -392,51 +482,16 @@ $maxName = if ($maxFile) {{ $maxFile.Name }} else {{ "" }}
         );
 
         let dl_clean = drive.id.trim_end_matches('\\').trim_end_matches(':');
-        let fmt_ps = format!(
-            r#"
-$part = Get-Partition -DriveLetter '{dl_clean}' -ErrorAction Stop | Select-Object -First 1
-$disk = Get-Disk -Number $part.DiskNumber -ErrorAction Stop
-if ($disk.BusType -ne 'USB') {{ throw "Safety Refusal: Not a USB disk!" }}
-Set-Disk -Number $disk.Number -IsReadOnly $false -ErrorAction SilentlyContinue
-Clear-Disk -Number $disk.Number -RemoveData -RemoveOEM -Confirm:$false
-Initialize-Disk -Number $disk.Number -PartitionStyle GPT
-$maxFatBytes = [int64]31 * 1GB
-if ($disk.Size -gt $maxFatBytes) {{
-  $newPart = New-Partition -DiskNumber $disk.Number -Size $maxFatBytes -AssignDriveLetter
-}} else {{
-  $newPart = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
-}}
-Format-Volume -Partition $newPart -FileSystem FAT32 -NewFileSystemLabel '{clean_label}' -Confirm:$false | Out-Null
-"$($newPart.DriveLetter):"
-"#
-        );
-        let fmt_out = crate::cmd_exec::run_hidden_powershell(&fmt_ps, 35000);
-        let Ok(fmt_res) = fmt_out else {
-            let _ = crate::cmd_exec::run_hidden_powershell(
-                &format!("Dismount-DiskImage -ImagePath '{iso_esc}' -ErrorAction SilentlyContinue"),
-                5000,
-            );
-            return Err("Timed out waiting to format USB drive.".into());
+        let new_usb_dl = match format_usb_via_diskpart(dl_clean, &clean_label) {
+            Ok(letter) => letter,
+            Err(err) => {
+                let _ = crate::cmd_exec::run_hidden_powershell(
+                    &format!("Dismount-DiskImage -ImagePath '{iso_esc}' -ErrorAction SilentlyContinue"),
+                    5000,
+                );
+                return Err(format!("Could not format USB '{}': {err}", drive.label));
+            }
         };
-        if !fmt_res.success {
-            let _ = crate::cmd_exec::run_hidden_powershell(
-                &format!("Dismount-DiskImage -ImagePath '{iso_esc}' -ErrorAction SilentlyContinue"),
-                5000,
-            );
-            return Err(format!(
-                "Could not format USB '{}': {}. Close File Explorer windows open on that USB and ensure Admin Ready is green.",
-                drive.label,
-                fmt_res.stderr.trim()
-            ));
-        }
-        let new_usb_dl = fmt_res
-            .stdout
-            .lines()
-            .last()
-            .map(str::trim)
-            .filter(|s| s.ends_with(':'))
-            .unwrap_or(&drive.id)
-            .to_string();
 
         emit_step(
             3,
@@ -500,7 +555,7 @@ Format-Volume -Partition $newPart -FileSystem FAT32 -NewFileSystemLabel '{clean_
     }
 }
 
-fn locate_uefi_bridge_binary() -> Option<PathBuf> {
+pub(crate) fn locate_uefi_bridge_binary() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {

@@ -80,6 +80,7 @@ import type {
   SwitcherOverview,
   SwitchMode,
   UpdateCheckReport,
+  UsbDriveReport,
   UsbInspectionReport,
   WifiSyncReport,
 } from "./types/bridge";
@@ -118,6 +119,7 @@ function MacOsStyleSwitcher() {
   const [installerInitialStep, setInstallerInitialStep] = useState<1 | 2 | 3 | 4>(1);
   const [installerInitialDistro, setInstallerInitialDistro] = useState("ryoku");
   const [sameOsPopupUsb, setSameOsPopupUsb] = useState<string | null>(null);
+  const [sameOsUsbSnapshot, setSameOsUsbSnapshot] = useState<UsbDriveReport | null>(null);
   const [dismissedSameOsIds, setDismissedSameOsIds] = useState<string[]>([]);
   const [ccOpen, setCcOpen] = useState(false);
   const [ccTab, setCcTab] = useState<ControlCenterTab>("wifi");
@@ -157,13 +159,13 @@ function MacOsStyleSwitcher() {
   useEffect(() => {
     void refreshAll();
     const usbPoll = setInterval(() => {
-      if (installerOpen || settingsOpen || ccOpen) return;
+      if (installerOpen || settingsOpen || ccOpen || Boolean(sameOsPopupUsb)) return;
       void inspectUsbDrives()
         .then(setUsbReport)
         .catch(() => {});
     }, 10000);
     return () => clearInterval(usbPoll);
-  }, [refreshAll, installerOpen, settingsOpen, ccOpen]);
+  }, [refreshAll, installerOpen, settingsOpen, ccOpen, sameOsPopupUsb]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -193,7 +195,7 @@ function MacOsStyleSwitcher() {
 
   // Auto-open iOS/macOS Same-OS Popup when pendrive matches running PC OS (unless dismissed or modal open)
   useEffect(() => {
-    if (!overview || !usbReport || installerOpen || settingsOpen || explainerOpen) return;
+    if (!overview || !usbReport || installerOpen || settingsOpen || explainerOpen || Boolean(sameOsPopupUsb)) return;
     const pcFamily = overview.current_os.toLowerCase().includes("win") ? "windows" : "linux";
     const matching = usbReport.drives.find(
       (u) =>
@@ -201,8 +203,9 @@ function MacOsStyleSwitcher() {
         u.detected_os_family === pcFamily &&
         !dismissedSameOsIds.includes(u.id)
     );
-    if (matching && sameOsPopupUsb !== matching.id) {
+    if (matching) {
       setSameOsPopupUsb(matching.id);
+      setSameOsUsbSnapshot(matching);
     }
   }, [overview, usbReport, installerOpen, settingsOpen, explainerOpen, dismissedSameOsIds, sameOsPopupUsb]);
 
@@ -407,6 +410,51 @@ function MacOsStyleSwitcher() {
       setFeedback(String(err));
     }
   };
+
+  const handleCloseSameOs = useCallback(() => {
+    if (sameOsPopupUsb) {
+      setDismissedSameOsIds((prev) =>
+        prev.includes(sameOsPopupUsb) ? prev : [...prev, sameOsPopupUsb]
+      );
+    }
+    setSameOsPopupUsb(null);
+    setSameOsUsbSnapshot(null);
+  }, [sameOsPopupUsb]);
+
+  const handleChooseLinuxSameOs = useCallback(
+    (distroId: string) => {
+      if (sameOsPopupUsb) {
+        setDismissedSameOsIds((prev) =>
+          prev.includes(sameOsPopupUsb) ? prev : [...prev, sameOsPopupUsb]
+        );
+      }
+      setSameOsPopupUsb(null);
+      setSameOsUsbSnapshot(null);
+      setInstallerInitialDistro(distroId);
+      setInstallerInitialStep(1);
+      setInstallerOpen(true);
+    },
+    [sameOsPopupUsb]
+  );
+
+  const handleBootAnywaySameOs = useCallback(async (usbId: string) => {
+    setSameOsPopupUsb(null);
+    setSameOsUsbSnapshot(null);
+    try {
+      const msg = await bootFromUsbNext(usbId);
+      setFeedback(msg);
+    } catch (e) {
+      setFeedback(String(e));
+    }
+  }, []);
+
+  const handleFormattedSameOs = useCallback(
+    (msg: string) => {
+      setFeedback(msg);
+      void refreshAll();
+    },
+    [refreshAll]
+  );
 
   const fixCount =
     overview?.action_notices.filter((n) => n.severity === "fix").length ?? 0;
@@ -920,7 +968,10 @@ function MacOsStyleSwitcher() {
                                 : "linux") && (
                               <button
                                 type="button"
-                                onClick={() => setSameOsPopupUsb(usb.id)}
+                                onClick={() => {
+                                  setSameOsPopupUsb(usb.id);
+                                  setSameOsUsbSnapshot(usb);
+                                }}
                                 className="rounded-full border border-amber-400/40 bg-amber-500/15 px-3.5 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
                               >
                                 Format to Other OS
@@ -1057,7 +1108,9 @@ function MacOsStyleSwitcher() {
                         onClick={handleInstallEfi}
                         className="rounded-full bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
                       >
-                        Install to Startup Menu
+                        {overview.efi_status.bridge_installed && overview.efi_status.nvram_entry_active
+                          ? "Re-Verify OS-Bridge Boot Menu (#1)"
+                          : "Activate OS-Bridge Boot Menu (#1)"}
                       </button>
                       {overview.efi_status.deactivated ? (
                         <button
@@ -1065,7 +1118,7 @@ function MacOsStyleSwitcher() {
                           onClick={handleReactivate}
                           className="rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
                         >
-                          Turn On Startup Menu
+                          Switch Back to OS-Bridge Menu
                         </button>
                       ) : (
                         <button
@@ -1073,7 +1126,7 @@ function MacOsStyleSwitcher() {
                           onClick={handleDeactivate}
                           className="rounded-full border border-amber-500/40 bg-amber-500/15 px-4 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
                         >
-                          Pause (Keep Settings)
+                          Return to Windows Primary (Keep Data)
                         </button>
                       )}
                       <button
@@ -1086,6 +1139,45 @@ function MacOsStyleSwitcher() {
                       </button>
                     </div>
                   </div>
+
+                  {/* Honest Firmware / Secure Boot / NVRAM Pills */}
+                  <div className="flex flex-wrap gap-2 text-[11px]">
+                    <span
+                      className={`rounded-full px-2.5 py-1 font-semibold ${
+                        overview.efi_status.bridge_installed
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-amber-500/20 text-amber-300"
+                      }`}
+                    >
+                      UEFI Binary: {overview.efi_status.bridge_installed ? "Deployed ✓" : "Missing"}
+                    </span>
+                    <span
+                      className={`rounded-full px-2.5 py-1 font-semibold ${
+                        overview.efi_status.nvram_entry_active
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-amber-500/20 text-amber-300"
+                      }`}
+                    >
+                      Firmware #1: {overview.efi_status.nvram_entry_active ? "OS-Bridge Active ✓" : "Windows Boot Manager"}
+                    </span>
+                    <span
+                      className={`rounded-full px-2.5 py-1 font-semibold ${
+                        overview.efi_status.secure_boot_enabled
+                          ? "bg-amber-500/25 text-amber-200"
+                          : "bg-emerald-500/20 text-emerald-300"
+                      }`}
+                    >
+                      Secure Boot: {overview.efi_status.secure_boot_enabled ? "ON (Blocks OS-Bridge / Ryoku)" : "OFF ✓"}
+                    </span>
+                  </div>
+
+                  {overview.efi_status.secure_boot_enabled && !overview.efi_status.deactivated && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-400/40 bg-amber-500/10 p-3 text-xs text-amber-100">
+                      <span>
+                        <strong>Why Windows booted directly:</strong> Secure Boot is currently <strong>ON</strong> on this PC, which blocks unsigned UEFI switchers and Linux ISOs like Ryoku. Click <strong>Reboot to BIOS</strong>, set <strong>Secure Boot → Disabled</strong> once, and Save &amp; Exit.
+                      </span>
+                    </div>
+                  )}
                 </section>
 
                 {/* Clear Bootloader & Admin Explanation */}
@@ -1209,39 +1301,15 @@ function MacOsStyleSwitcher() {
         open={Boolean(sameOsPopupUsb)}
         currentOsName={overview?.current_os_name ?? "Windows 11"}
         currentOsIcon={activeEntry?.icon ?? "windows"}
-        usb={usbReport?.drives.find((d) => d.id === sameOsPopupUsb) ?? null}
-        onClose={() => {
-          if (sameOsPopupUsb) {
-            setDismissedSameOsIds((prev) =>
-              prev.includes(sameOsPopupUsb) ? prev : [...prev, sameOsPopupUsb]
-            );
-          }
-          setSameOsPopupUsb(null);
-        }}
-        onChooseLinuxAndFlash={(distroId) => {
-          if (sameOsPopupUsb) {
-            setDismissedSameOsIds((prev) =>
-              prev.includes(sameOsPopupUsb) ? prev : [...prev, sameOsPopupUsb]
-            );
-          }
-          setSameOsPopupUsb(null);
-          setInstallerInitialDistro(distroId);
-          setInstallerInitialStep(1);
-          setInstallerOpen(true);
-        }}
-        onBootAnyway={async (usbId) => {
-          setSameOsPopupUsb(null);
-          try {
-            const msg = await bootFromUsbNext(usbId);
-            setFeedback(msg);
-          } catch (e) {
-            setFeedback(String(e));
-          }
-        }}
-        onFormatted={(msg) => {
-          setFeedback(msg);
-          void refreshAll();
-        }}
+        usb={
+          sameOsPopupUsb
+            ? usbReport?.drives.find((d) => d.id === sameOsPopupUsb) ?? sameOsUsbSnapshot
+            : null
+        }
+        onClose={handleCloseSameOs}
+        onChooseLinuxAndFlash={handleChooseLinuxSameOs}
+        onBootAnyway={handleBootAnywaySameOs}
+        onFormatted={handleFormattedSameOs}
       />
 
       <OsInstallerModal

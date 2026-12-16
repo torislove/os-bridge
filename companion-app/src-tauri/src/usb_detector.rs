@@ -20,6 +20,7 @@ pub struct UsbDriveReport {
     pub partitions_summary: String,
     pub created_by: Option<String>,
     pub uefi_bootable: bool,
+    pub boot_partition_id: Option<String>,
     pub detected_payload: Option<String>,
     pub detected_os_id: Option<String>,
     pub detected_os_icon: String,
@@ -106,7 +107,7 @@ pub fn boot_from_usb_next(usb_id: &str) -> Result<String, String> {
 
     if !drive.uefi_bootable {
         return Err(format!(
-            "USB '{}' does not have a 64-bit UEFI bootloader (\\EFI\\BOOT\\BOOTX64.EFI). Flash it with Rufus (GPT/UEFI mode) first.",
+            "USB '{}' does not have a 64-bit UEFI bootloader (\\EFI\\BOOT\\BOOTX64.EFI). Use OS-Bridge's 'Flash + OS-Bridge (1 Click)' button in Step 2 first.",
             drive.label
         ));
     }
@@ -121,7 +122,9 @@ pub fn boot_from_usb_next(usb_id: &str) -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         let admin_now = crate::admin::check_admin_status().is_admin;
-        if let Some(guid) = find_windows_firmware_usb_guid(&drive.label) {
+        if let Some(guid) =
+            find_windows_firmware_usb_guid(&drive.label, drive.boot_partition_id.as_deref())
+        {
             let bootseq = crate::cmd_exec::run_hidden_with_timeout(
                 "bcdedit",
                 &["/set", "{fwbootmgr}", "bootsequence", &guid],
@@ -197,6 +200,7 @@ pub fn inspect_usb_partition_group(
     parts: &[(PathBuf, String, String, String, f64)], // (root, drive_letter, vol_label, fs, free_gb)
 ) -> UsbDriveReport {
     let mut uefi_bootable = false;
+    let mut boot_partition_id: Option<String> = None;
     let mut is_ventoy = false;
     let mut has_rufus_boot = false;
     let mut has_windows_sources = false;
@@ -236,10 +240,14 @@ pub fn inspect_usb_partition_group(
             || root.join("EFI").join("Boot").join("bootx64.efi").exists()
         {
             uefi_bootable = true;
+            if boot_partition_id.is_none() || fs_name.to_ascii_uppercase().contains("FAT") {
+                boot_partition_id = Some(dl.clone());
+            }
         }
         // Check if RUFUS_BOOT FAT companion partition has \EFI\* even if filename differs
         if label.eq_ignore_ascii_case("RUFUS_BOOT") && root.join("EFI").exists() {
             uefi_bootable = true;
+            boot_partition_id = Some(dl.clone());
         }
 
         if root.join("ventoy").exists()
@@ -464,6 +472,7 @@ pub fn inspect_usb_partition_group(
         partitions_summary: part_labels.join(" • "),
         created_by,
         uefi_bootable,
+        boot_partition_id,
         detected_payload,
         detected_os_id,
         detected_os_icon,
@@ -632,32 +641,87 @@ Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
 }
 
 #[cfg(target_os = "windows")]
-fn find_windows_firmware_usb_guid(usb_label: &str) -> Option<String> {
+fn find_windows_firmware_usb_guid(usb_label: &str, boot_partition_id: Option<&str>) -> Option<String> {
     let out = crate::cmd_exec::run_hidden_with_timeout("bcdedit", &["/enum", "firmware"], 2500).ok()?;
     if !out.success {
         return None;
     }
-    let mut current_id: Option<String> = None;
-    let label_lc = usb_label.to_ascii_lowercase();
+
+    #[derive(Default)]
+    struct FwBlock {
+        id: Option<String>,
+        device: String,
+        desc: String,
+    }
+
+    let mut blocks: Vec<FwBlock> = Vec::new();
+    let mut cur = FwBlock::default();
     for line in out.stdout.lines() {
         let trimmed = line.trim();
-        if trimmed.to_ascii_lowercase().starts_with("identifier") {
-            current_id = trimmed.split_whitespace().last().map(|s| s.to_string());
-        } else if trimmed.to_ascii_lowercase().starts_with("description") {
-            let desc_lc = trimmed.to_ascii_lowercase();
-            if desc_lc.contains("usb")
-                || desc_lc.contains("removable")
-                || desc_lc.contains("flash")
-                || desc_lc.contains("pendrive")
-                || desc_lc.contains("sandisk")
-                || desc_lc.contains("kingston")
-                || (!label_lc.is_empty() && desc_lc.contains(&label_lc))
+        if trimmed.is_empty() {
+            if cur.id.is_some() {
+                blocks.push(cur);
+                cur = FwBlock::default();
+            }
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("identifier") {
+            if cur.id.is_some() {
+                blocks.push(cur);
+                cur = FwBlock::default();
+            }
+            cur.id = trimmed.split_whitespace().last().map(|s| s.to_string());
+        } else if lower.starts_with("device") {
+            cur.device = trimmed.to_ascii_lowercase();
+        } else if lower.starts_with("description") {
+            cur.desc = trimmed.to_ascii_lowercase();
+        }
+    }
+    if cur.id.is_some() {
+        blocks.push(cur);
+    }
+
+    let is_usb_desc = |desc: &str| {
+        let label_lc = usb_label.to_ascii_lowercase();
+        let label_first = label_lc.split_whitespace().next().unwrap_or("");
+        desc.contains("usb")
+            || desc.contains("removable")
+            || desc.contains("flash")
+            || desc.contains("pendrive")
+            || desc.contains("sandisk")
+            || desc.contains("kingston")
+            || (!label_lc.is_empty() && desc.contains(&label_lc))
+            || (!label_first.is_empty() && label_first.len() >= 4 && desc.contains(label_first))
+    };
+
+    // Priority 1: Match the exact EFI/FAT partition letter (e.g. device partition=E:) instead of NTFS Partition 1!
+    if let Some(boot_dl) = boot_partition_id {
+        let dl_clean = boot_dl.trim().trim_end_matches('\\').to_ascii_lowercase();
+        if !dl_clean.is_empty() {
+            let pat = format!("partition={dl_clean}");
+            if let Some(b) = blocks
+                .iter()
+                .find(|b| b.device.contains(&pat) && (is_usb_desc(&b.desc) || !b.device.contains("harddisk")))
             {
-                return current_id;
+                return b.id.clone();
             }
         }
     }
-    None
+
+    // Priority 2: Match USB/Removable Partition 2 (EFI partition on dual-partition USB sticks)
+    if let Some(b) = blocks
+        .iter()
+        .find(|b| is_usb_desc(&b.desc) && b.desc.contains("partition 2"))
+    {
+        return b.id.clone();
+    }
+
+    // Priority 3: Any matching USB/Removable firmware block
+    blocks
+        .iter()
+        .find(|b| is_usb_desc(&b.desc))
+        .and_then(|b| b.id.clone())
 }
 
 #[cfg(target_os = "linux")]
@@ -705,6 +769,7 @@ mod tests {
         );
 
         assert!(rep.uefi_bootable);
+        assert_eq!(rep.boot_partition_id.as_deref(), Some("E:"));
         assert!(rep.legacy_warning.is_none());
         assert_eq!(rep.detected_os_icon, "windows");
         assert_eq!(rep.detected_os_family, "windows");

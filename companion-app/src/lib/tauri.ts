@@ -490,6 +490,8 @@ export async function getEfiSetupStatus(): Promise<EfiSetupStatus> {
       esp_detected: true,
       esp_location: "EFI System Partition",
       bridge_installed: browserEfiInstalled,
+      nvram_entry_active: !deactivated && browserEfiInstalled,
+      secure_boot_enabled: false,
       backup_exists: browserEfiInstalled,
       backup_path: "EFI/OSBridge/backup/BOOTX64.EFI.bak",
       readiness_score: browserClockFixed ? 100 : 80,

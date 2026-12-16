@@ -130,6 +130,8 @@ export interface EfiSetupStatus {
   esp_detected: boolean;
   esp_location: string;
   bridge_installed: boolean;
+  nvram_entry_active: boolean;
+  secure_boot_enabled: boolean;
   backup_exists: boolean;
   backup_path: string;
   readiness_score: number;
@@ -272,6 +274,7 @@ export interface UsbDriveReport {
   partitions_summary: string;
   created_by: string | null;
   uefi_bootable: boolean;
+  boot_partition_id?: string | null;
   detected_payload: string | null;
   detected_os_id: string | null;
   detected_os_icon: string;
