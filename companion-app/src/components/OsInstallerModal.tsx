@@ -16,24 +16,21 @@ import {
   ShieldCheck,
   Sparkles,
   Usb,
-  Wrench,
   X,
 } from "lucide-react";
 import {
   bootFromUsbNext,
   bundleOsBridgeOnUsb,
   cancelIsoDownload,
-  detectRufus,
   downloadDistroIso,
   executeSafeShrink,
   findExistingIso,
+  flashIsoToUsb,
   formatUsbForLinux,
   getBitLockerKey,
   inspectDiskLayout,
   inspectUsbDrives,
-  installRufusViaWinget,
   isTauriRuntime,
-  launchRufus,
   listDistroCatalog,
   openExternalUrl,
   previewShrinkPlan,
@@ -45,8 +42,8 @@ import type {
   ExistingIsoInfo,
   IsoProgressEvent,
   PartitionSegment,
-  RufusStatus,
   ShrinkPreviewPlan,
+  UsbFlashProgress,
   UsbInspectionReport,
 } from "../types/bridge";
 import { OsIcon3D } from "./OsIcon3D";
@@ -72,7 +69,6 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
   const [customIsoUrl, setCustomIsoUrl] = useState("");
   const [dlProgress, setDlProgress] = useState<IsoProgressEvent | null>(null);
   const [usbReport, setUsbReport] = useState<UsbInspectionReport | null>(null);
-  const [rufus, setRufus] = useState<RufusStatus | null>(null);
   const [targetDrive, setTargetDrive] = useState<string>("C:");
   const [diskLayout, setDiskLayout] = useState<DiskLayoutReport | null>(null);
   const [shrinkGb, setShrinkGb] = useState(60);
@@ -80,21 +76,22 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
   const [confirmShrinkText, setConfirmShrinkText] = useState("");
   const [formatTargetId, setFormatTargetId] = useState<string | null>(null);
   const [formatConfirmText, setFormatConfirmText] = useState("");
+  const [flashTargetId, setFlashTargetId] = useState<string | null>(null);
+  const [flashConfirmText, setFlashConfirmText] = useState("");
+  const [flashProgress, setFlashProgress] = useState<UsbFlashProgress | null>(null);
   const [bitlockerKeyText, setBitlockerKeyText] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const loadAll = useCallback(async (driveOverride?: string) => {
     try {
-      const [cat, usb, rf, disk] = await Promise.all([
+      const [cat, usb, disk] = await Promise.all([
         listDistroCatalog(),
         inspectUsbDrives(),
-        detectRufus(),
         inspectDiskLayout(driveOverride),
       ]);
       setCatalog(cat);
       setUsbReport(usb);
-      setRufus(rf);
       setDiskLayout(disk);
       setTargetDrive(disk.resizable_drive);
       setShrinkGb((prev) =>
@@ -140,8 +137,12 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
         });
       }
     });
+    const unlistenFlash = listen<UsbFlashProgress>("usb-flash-progress", (e) => {
+      setFlashProgress(e.payload);
+    });
     return () => {
       void unlisten.then((fn) => fn());
+      void unlistenFlash.then((fn) => fn());
     };
   }, [open]);
 
@@ -472,11 +473,31 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
               {isoPath && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-400/35 bg-emerald-500/10 px-4 py-2.5 text-xs">
                   <span className="truncate text-emerald-100">
-                    <strong>ISO Selected:</strong> {isoPath}
+                    <strong>ISO Ready to Flash:</strong> {isoPath}
                   </span>
                   <span className="rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                    Ready for Rufus ✓
+                    Ready ✓
                   </span>
+                </div>
+              )}
+
+              {flashProgress && (
+                <div className="space-y-2 rounded-2xl border border-sky-400/40 bg-slate-950/85 p-4">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold text-white">{flashProgress.stage}</span>
+                    <span className="text-emerald-300">
+                      Step {flashProgress.step}/{flashProgress.total_steps}
+                    </span>
+                  </div>
+                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all duration-300"
+                      style={{
+                        width: `${Math.round((flashProgress.step / flashProgress.total_steps) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-300">{flashProgress.message}</p>
                 </div>
               )}
 
@@ -537,16 +558,33 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                           </div>
 
                           <div className="flex flex-wrap gap-1.5">
+                            {isoPath && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  setFlashTargetId(flashTargetId === d.id ? null : d.id);
+                                  setFormatTargetId(null);
+                                  setFlashConfirmText("");
+                                }}
+                                className="inline-flex items-center gap-1 rounded-full bg-emerald-400 px-3.5 py-1.5 text-[11px] font-bold text-slate-950 shadow hover:bg-emerald-300"
+                              >
+                                <Sparkles className="h-3 w-3" />
+                                Flash {selectedOs.name} + OS-Bridge (1 Click)
+                              </button>
+                            )}
+
                             <button
                               type="button"
                               disabled={busy}
                               onClick={() => {
                                 setFormatTargetId(formatTargetId === d.id ? null : d.id);
+                                setFlashTargetId(null);
                                 setFormatConfirmText("");
                               }}
                               className="rounded-full border border-amber-400/40 bg-amber-500/15 px-3 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
                             >
-                              Format for Linux
+                              Format USB Only
                             </button>
 
                             <button
@@ -593,6 +631,50 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                           </div>
                         </div>
 
+                        {flashTargetId === d.id && (
+                          <div className="space-y-2 rounded-xl border border-emerald-400/40 bg-emerald-500/10 p-3 text-xs">
+                            <div className="text-emerald-100">
+                              Built-in Flasher: Will erase <strong>{d.label} ({d.id})</strong> only, format GPT FAT32, copy{" "}
+                              <strong>{selectedOs.name}</strong> boot files, and put OS-Bridge EFI inside!
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <input
+                                type="text"
+                                value={flashConfirmText}
+                                onChange={(e) => setFlashConfirmText(e.target.value)}
+                                placeholder={`Type FLASH USB to flash ${d.id}`}
+                                className="flex-1 rounded-full border border-white/15 bg-slate-950/85 px-3 py-1.5 text-xs text-white"
+                              />
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  setFlashProgress({
+                                    step: 1,
+                                    total_steps: 4,
+                                    stage: "Starting Flash...",
+                                    message: `Preparing ${d.label} (${d.id})...`,
+                                  });
+                                  try {
+                                    const msg = await flashIsoToUsb(d.id, isoPath, flashConfirmText);
+                                    setStatusMsg(msg);
+                                    setFlashTargetId(null);
+                                    await loadAll(targetDrive);
+                                  } catch (e) {
+                                    setStatusMsg(String(e));
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                                className="rounded-full bg-emerald-400 px-4 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-300"
+                              >
+                                {busy ? "Flashing..." : "Confirm & Flash Now"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
                         {formatTargetId === d.id && (
                           <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-400/35 bg-amber-500/10 p-2.5">
                             <input
@@ -634,62 +716,17 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                 )}
               </div>
 
-              {/* Flash with Rufus Card */}
-              <div className="rounded-2xl border border-sky-500/25 bg-sky-500/10 p-4 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
-                      <Sparkles className="h-3.5 w-3.5 text-sky-400" />
-                      Flash {selectedOs.name} Onto Pendrive with Rufus
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-slate-300">
-                      {rufus?.message ?? "Checking Rufus..."}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    {!rufus?.installed && rufus?.winget_available && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={async () => {
-                          setBusy(true);
-                          try {
-                            const msg = await installRufusViaWinget();
-                            setStatusMsg(msg);
-                            await loadAll(targetDrive);
-                          } catch (e) {
-                            setStatusMsg(String(e));
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                        className="rounded-full bg-white/15 px-3.5 py-1.5 text-[11px] font-semibold text-white hover:bg-white/25"
-                      >
-                        Install Rufus (1 Click)
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={async () => {
-                        setBusy(true);
-                        try {
-                          const msg = await launchRufus(isoPath || undefined);
-                          setStatusMsg(msg);
-                        } catch (e) {
-                          setStatusMsg(String(e));
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-full bg-sky-500 px-4 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-sky-400"
-                    >
-                      <Wrench className="h-3 w-3" />
-                      Open Rufus (Pre-fill ISO)
-                    </button>
-                  </div>
+              {/* OS-Bridge Built-in USB Maker Guide */}
+              <div className="rounded-2xl border border-sky-500/25 bg-sky-500/10 p-4 space-y-1.5">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                  <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                  OS-Bridge Built-In Bootable USB Maker (100% Native)
                 </div>
+                <p className="text-[11px] text-slate-300">
+                  {isoPath
+                    ? `ISO ready (${isoPath}). Click the green 'Flash ${selectedOs.name} + OS-Bridge (1 Click)' button on your pendrive card above to format, write bootable files, and embed uefi-bridge.efi automatically.`
+                    : `Pick or download ${selectedOs.name} in Step 1 first — then click 'Flash ${selectedOs.name} + OS-Bridge (1 Click)' on your pendrive card above.`}
+                </p>
               </div>
             </div>
           )}
@@ -926,7 +963,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                   icon: Usb,
                   title: "1. Flash USB + Put OS-Bridge Inside",
                   detail:
-                    "In Step 2, flash your downloaded ISO (Ryoku, Ubuntu, CachyOS, Fedora) onto your pendrive with Rufus, then click 'Put OS-Bridge on USB' so uefi-bridge.efi & attach-linux.sh sit on your USB.",
+                    "In Step 2, click 'Flash + OS-Bridge (1 Click)' on your pendrive to write Ryoku / Ubuntu / CachyOS AND embed uefi-bridge.efi & attach-linux.sh onto your USB.",
                 },
                 {
                   icon: Layers,

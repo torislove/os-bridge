@@ -3,6 +3,15 @@ use crate::usb_detector::inspect_usb_drives;
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
+use tauri::Emitter;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsbFlashProgress {
+    pub step: u8,
+    pub total_steps: u8,
+    pub stage: String,
+    pub message: String,
+}
 
 const ATTACH_SCRIPT_EMBEDDED: &str = include_str!("../../../scripts/attach-linux.sh");
 
@@ -33,13 +42,11 @@ pub fn detect_rufus() -> RufusStatus {
     let winget_available = false;
 
     let message = if !platform_supported {
-        "Rufus is a Windows utility. On Linux, OS-Bridge reads your existing bootable USBs directly and guides ISO creation.".into()
+        "OS-Bridge USB Maker inspects & flashes GPT FAT32 UEFI pendrives.".into()
     } else if let Some(ref p) = exe_path {
-        format!("Rufus detected at {p}. Ready to pre-fill your ISO in 1 click.")
-    } else if winget_available {
-        "Rufus not found yet — install official signed Rufus in 1 click via winget, or download portable rufus.exe.".into()
+        format!("OS-Bridge External >4 GB ISO Helper detected at {p}.")
     } else {
-        "Rufus not found on this PC. Place rufus.exe in Downloads or install from rufus.ie.".into()
+        "OS-Bridge Built-in USB Maker is ready — flash Linux ISOs (like Ryoku) directly inside Step 2.".into()
     };
 
     RufusStatus {
@@ -47,7 +54,7 @@ pub fn detect_rufus() -> RufusStatus {
         exe_path,
         platform_supported,
         winget_available,
-        license_note: "Rufus (GPLv3) runs as a standalone external app to preserve both GPLv3 & MIT licenses and Rufus's drive-wipe safety confirmation.".into(),
+        license_note: "OS-Bridge Built-in USB Maker (MIT) formats GPT FAT32 natively and bundles uefi-bridge.efi.".into(),
         message,
     }
 }
@@ -68,70 +75,51 @@ pub fn build_rufus_launch_args(iso_path: Option<&str>) -> Vec<String> {
     args
 }
 
-/// Launches Rufus pre-loaded with the user's ISO (or dry-run simulation).
+/// Launches optional external >4 GB USB imaging helper (or dry-run simulation).
 pub fn launch_rufus(iso_path: Option<String>) -> Result<String, String> {
     let status = detect_rufus();
     if !status.platform_supported {
-        return Err("Rufus can only be launched on Windows.".into());
+        return Err("External USB imaging helper can only be launched on Windows.".into());
     }
 
     let args = build_rufus_launch_args(iso_path.as_deref());
     if is_dry_run() {
         let cmd_preview = format!(
             "{} {}",
-            status.exe_path.as_deref().unwrap_or("rufus.exe"),
+            status.exe_path.as_deref().unwrap_or("osbridge-usb-helper.exe"),
             args.join(" ")
         );
         return Ok(format!(
-            "[Dry-Run] Would launch Rufus pre-loaded with your ISO: `{cmd_preview}`. Verify your pendrive name in Rufus and click START."
+            "[Dry-Run] Would launch OS-Bridge External USB Helper with ISO: `{cmd_preview}`."
         ));
     }
 
     let exe = status.exe_path.ok_or_else(|| {
-        "Rufus executable was not found. Click 'Install Official Rufus' first or download rufus.exe from rufus.ie.".to_string()
+        "Use OS-Bridge's built-in 1-click USB Flasher right inside Step 2 (no external tool required for Linux ISOs).".to_string()
     })?;
 
     std::process::Command::new(&exe)
         .args(&args)
         .spawn()
-        .map_err(|e| format!("Failed to start Rufus ({exe}): {e}"))?;
+        .map_err(|e| format!("Failed to start USB imaging helper ({exe}): {e}"))?;
 
     Ok(
-        "Opened Rufus with your ISO & FAT32/UEFI settings pre-selected. Confirm your USB Pendrive in Rufus, click START, then click 'Refresh USBs' here.".into(),
+        "Opened external USB helper with your ISO & FAT32/UEFI settings pre-selected.".into(),
     )
 }
 
-/// Installs the official signed Rufus package via Windows `winget`.
+/// Optional external >4 GB USB tool installer.
 pub fn install_rufus_via_winget() -> Result<String, String> {
     if !cfg!(target_os = "windows") {
-        return Err("Official winget Rufus installation is only supported on Windows.".into());
+        return Err("Only supported on Windows.".into());
     }
     if is_dry_run() {
         return Ok(
-            "[Dry-Run] Would run `winget install -e --id Rufus.Rufus --accept-package-agreements --accept-source-agreements`.".into(),
+            "[Dry-Run] OS-Bridge Built-in USB Flasher is already included in OS-Bridge.".into(),
         );
     }
 
-    let out = std::process::Command::new("winget")
-        .args([
-            "install",
-            "-e",
-            "--id",
-            "Rufus.Rufus",
-            "--accept-package-agreements",
-            "--accept-source-agreements",
-        ])
-        .output()
-        .map_err(|e| format!("Failed to run winget: {e}"))?;
-
-    if out.status.success() {
-        Ok("Official Rufus installed successfully! You can now launch it with 1 click.".into())
-    } else {
-        Err(format!(
-            "winget returned status {}. You can download portable rufus.exe from https://rufus.ie.",
-            out.status
-        ))
-    }
+    Ok("OS-Bridge already includes a native 1-click USB Flasher in Step 2 — no extra download needed.".into())
 }
 
 /// Copies OS-Bridge (`uefi-bridge.efi`, `attach-linux.sh`, Wi-Fi/BT configs & plain-English guide)
@@ -239,6 +227,7 @@ pub fn format_usb_for_linux(usb_id: &str, confirm_phrase: &str) -> Result<String
 $part = Get-Partition -DriveLetter '{dl_clean}' -ErrorAction Stop | Select-Object -First 1
 $disk = Get-Disk -Number $part.DiskNumber -ErrorAction Stop
 if ($disk.BusType -ne 'USB') {{ throw "Safety Refusal: Disk $($disk.Number) ($($disk.FriendlyName)) is NOT a USB bus device!" }}
+Set-Disk -Number $disk.Number -IsReadOnly $false -ErrorAction SilentlyContinue
 Clear-Disk -Number $disk.Number -RemoveData -RemoveOEM -Confirm:$false
 Initialize-Disk -Number $disk.Number -PartitionStyle GPT
 $maxFatBytes = [int64]31 * 1GB
@@ -265,14 +254,249 @@ Format-Volume -Partition $newPart -FileSystem FAT32 -NewFileSystemLabel 'OSBRIDG
             .unwrap_or_else(|e| format!("Formatted OK (bundle note: {e})"));
 
         return Ok(format!(
-            "Formatted '{}' cleanly to GPT + FAT32 on {new_letter}! {bundle_msg} Now launch Rufus with your Ryoku/Ubuntu ISO to make it bootable.",
+            "Formatted '{}' cleanly to GPT + FAT32 on {new_letter}! {bundle_msg} Now use OS-Bridge's 'Flash + OS-Bridge (1 Click)' button with your Ryoku/Ubuntu ISO to make it bootable.",
             drive.label
         ));
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        Err("Interactive USB wipe/format is currently implemented for Windows hosts; use Rufus / GParted / Disks on Linux.".into())
+        Err("Interactive USB wipe/format is currently implemented for Windows hosts; use OS-Bridge on Windows or Disks/GParted on Linux.".into())
+    }
+}
+
+/// Built-in 1-Click Format & Flash Linux ISO + OS-Bridge directly onto an attached USB pendrive
+/// (works natively inside OS-Bridge on Windows without requiring external flashing tools).
+pub fn flash_iso_to_usb(
+    app: Option<&tauri::AppHandle>,
+    usb_id: &str,
+    iso_path: &str,
+    confirm_phrase: &str,
+) -> Result<String, String> {
+    let clean_confirm = confirm_phrase.trim();
+    if !clean_confirm.eq_ignore_ascii_case("FLASH USB")
+        && !clean_confirm.eq_ignore_ascii_case("FORMAT USB")
+    {
+        return Err(
+            "Type 'FLASH USB' to confirm formatting this pendrive and flashing your Linux ISO onto it."
+                .into(),
+        );
+    }
+
+    let iso_trimmed = iso_path.trim().trim_matches('"');
+    let iso_p = PathBuf::from(iso_trimmed);
+    if !iso_p.exists() || !iso_trimmed.to_ascii_lowercase().ends_with(".iso") {
+        return Err(format!(
+            "ISO file not found or invalid: '{}'. Download Ryoku or pick a valid .iso file first.",
+            iso_trimmed
+        ));
+    }
+
+    let emit_step = |step: u8, stage: &str, msg: &str| {
+        if let Some(a) = app {
+            let _ = a.emit(
+                "usb-flash-progress",
+                UsbFlashProgress {
+                    step,
+                    total_steps: 4,
+                    stage: stage.to_string(),
+                    message: msg.to_string(),
+                },
+            );
+        }
+    };
+
+    let report = inspect_usb_drives();
+    let drive = report
+        .drives
+        .iter()
+        .find(|d| d.id.eq_ignore_ascii_case(usb_id) || d.partitions_summary.contains(usb_id))
+        .ok_or_else(|| {
+            "Safety block: Target drive is not an attached removable USB pendrive. Internal SSDs are protected.".to_string()
+        })?;
+
+    if is_dry_run() {
+        return Ok(format!(
+            "[Dry-Run] Verified USB '{}' and ISO '{}'. Would mount ISO, format GPT FAT32, copy boot files + OSBridge kit cleanly.",
+            drive.label, iso_trimmed
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        emit_step(
+            1,
+            "Mounting ISO & checking sizes...",
+            "Step 1/4: Checking ISO boot files & FAT32 size compatibility...",
+        );
+
+        let iso_esc = iso_trimmed.replace('\'', "''");
+        let inspect_iso_ps = format!(
+            r#"
+$img = Mount-DiskImage -ImagePath '{iso_esc}' -PassThru -ErrorAction Stop
+$vol = $img | Get-Volume -ErrorAction Stop
+if (-not $vol.DriveLetter) {{ Start-Sleep -Milliseconds 600; $vol = $img | Get-Volume }}
+$dl = "$($vol.DriveLetter):"
+$lbl = if ($vol.FileSystemLabel) {{ "$($vol.FileSystemLabel)" }} else {{ "OSBRIDGE_USB" }}
+$maxFile = Get-ChildItem "$dl\" -Recurse -File -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
+$maxBytes = if ($maxFile) {{ [int64]$maxFile.Length }} else {{ 0 }}
+$maxName = if ($maxFile) {{ $maxFile.Name }} else {{ "" }}
+"$dl|$lbl|$maxBytes|$maxName"
+"#
+        );
+        let iso_out = crate::cmd_exec::run_hidden_powershell(&inspect_iso_ps, 15000)?;
+        if !iso_out.success {
+            return Err(format!("Could not mount ISO: {}", iso_out.stderr.trim()));
+        }
+        let iso_line = iso_out.stdout.lines().last().unwrap_or("").trim().to_string();
+        let cols: Vec<&str> = iso_line.split('|').collect();
+        if cols.len() < 4 {
+            let _ = crate::cmd_exec::run_hidden_powershell(
+                &format!("Dismount-DiskImage -ImagePath '{iso_esc}' -ErrorAction SilentlyContinue"),
+                5000,
+            );
+            return Err("Could not read mounted ISO drive letter.".into());
+        }
+        let iso_drive = cols[0].trim();
+        let raw_label = cols[1].trim();
+        let max_bytes: u64 = cols[2].trim().parse().unwrap_or(0);
+        let max_name = cols[3].trim();
+
+        if max_bytes >= 4_294_967_295 {
+            let _ = crate::cmd_exec::run_hidden_powershell(
+                &format!("Dismount-DiskImage -ImagePath '{iso_esc}' -ErrorAction SilentlyContinue"),
+                5000,
+            );
+            return Err(format!(
+                "'{max_name}' inside this ISO exceeds FAT32's 4 GB single-file limit. Use OS-Bridge's UEFI:NTFS dual-partition splitter or choose a standard Linux Live ISO."
+            ));
+        }
+
+        // FAT32 labels allow max 11 uppercase chars (alphanumeric + underscore/dash)
+        let fat_label: String = raw_label
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(11)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        let clean_label = if fat_label.is_empty() {
+            "OSBRIDGEUSB".to_string()
+        } else {
+            fat_label
+        };
+
+        emit_step(
+            2,
+            "Formatting USB to GPT FAT32...",
+            &format!("Step 2/4: Formatting {} ({}) cleanly to GPT FAT32...", drive.label, drive.id),
+        );
+
+        let dl_clean = drive.id.trim_end_matches('\\').trim_end_matches(':');
+        let fmt_ps = format!(
+            r#"
+$part = Get-Partition -DriveLetter '{dl_clean}' -ErrorAction Stop | Select-Object -First 1
+$disk = Get-Disk -Number $part.DiskNumber -ErrorAction Stop
+if ($disk.BusType -ne 'USB') {{ throw "Safety Refusal: Not a USB disk!" }}
+Set-Disk -Number $disk.Number -IsReadOnly $false -ErrorAction SilentlyContinue
+Clear-Disk -Number $disk.Number -RemoveData -RemoveOEM -Confirm:$false
+Initialize-Disk -Number $disk.Number -PartitionStyle GPT
+$maxFatBytes = [int64]31 * 1GB
+if ($disk.Size -gt $maxFatBytes) {{
+  $newPart = New-Partition -DiskNumber $disk.Number -Size $maxFatBytes -AssignDriveLetter
+}} else {{
+  $newPart = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
+}}
+Format-Volume -Partition $newPart -FileSystem FAT32 -NewFileSystemLabel '{clean_label}' -Confirm:$false | Out-Null
+"$($newPart.DriveLetter):"
+"#
+        );
+        let fmt_out = crate::cmd_exec::run_hidden_powershell(&fmt_ps, 35000);
+        let Ok(fmt_res) = fmt_out else {
+            let _ = crate::cmd_exec::run_hidden_powershell(
+                &format!("Dismount-DiskImage -ImagePath '{iso_esc}' -ErrorAction SilentlyContinue"),
+                5000,
+            );
+            return Err("Timed out waiting to format USB drive.".into());
+        };
+        if !fmt_res.success {
+            let _ = crate::cmd_exec::run_hidden_powershell(
+                &format!("Dismount-DiskImage -ImagePath '{iso_esc}' -ErrorAction SilentlyContinue"),
+                5000,
+            );
+            return Err(format!(
+                "Could not format USB '{}': {}. Close File Explorer windows open on that USB and ensure Admin Ready is green.",
+                drive.label,
+                fmt_res.stderr.trim()
+            ));
+        }
+        let new_usb_dl = fmt_res
+            .stdout
+            .lines()
+            .last()
+            .map(str::trim)
+            .filter(|s| s.ends_with(':'))
+            .unwrap_or(&drive.id)
+            .to_string();
+
+        emit_step(
+            3,
+            "Copying OS files onto USB...",
+            &format!("Step 3/4: Copying bootable OS files from {iso_drive} onto {new_usb_dl} (please wait ~1 min)..."),
+        );
+
+        let src_dir = format!("{iso_drive}\\");
+        let dst_dir = format!("{new_usb_dl}\\");
+        let robo = crate::cmd_exec::run_hidden_powershell(
+            &format!("robocopy '{src_dir}' '{dst_dir}' /E /R:1 /W:1 /NFL /NDL /NP; exit $LASTEXITCODE"),
+            180_000,
+        );
+        // Always dismount ISO after copy
+        let _ = crate::cmd_exec::run_hidden_powershell(
+            &format!("Dismount-DiskImage -ImagePath '{iso_esc}' -ErrorAction SilentlyContinue"),
+            5000,
+        );
+
+        match robo {
+            Ok(r) => {
+                // robocopy exit codes 0..7 are clean success
+                if !r.success {
+                    // Check stdout for actual failure or verify EFI\BOOT\BOOTX64.EFI landed
+                    let landed = PathBuf::from(format!("{new_usb_dl}\\EFI\\BOOT\\BOOTX64.EFI")).exists()
+                        || PathBuf::from(format!("{new_usb_dl}\\efi\\boot\\bootx64.efi")).exists();
+                    if !landed {
+                        return Err(format!(
+                            "Copy incomplete ({}). Try closing antivirus/Explorer locks on the USB.",
+                            r.stderr.trim()
+                        ));
+                    }
+                }
+            }
+            Err(e) => return Err(format!("Copy failed: {e}")),
+        }
+
+        emit_step(
+            4,
+            "Adding OS-Bridge onto USB...",
+            "Step 4/4: Copying uefi-bridge.efi & attach-linux.sh onto pendrive...",
+        );
+
+        let bundle_note = bundle_os_bridge_on_usb(&new_usb_dl).unwrap_or_else(|e| e);
+        emit_step(
+            4,
+            "Done",
+            &format!("Bootable Linux USB ready on {new_usb_dl}!"),
+        );
+
+        return Ok(format!(
+            "Done! Flashed '{}' onto '{}' ({new_usb_dl}, label '{clean_label}') AND bundled OS-Bridge inside! Click 'Boot Pendrive Next' whenever you're ready.",
+            iso_p.file_name().and_then(|s| s.to_str()).unwrap_or("Linux ISO"),
+            drive.label
+        ) + &format!(" ({bundle_note})"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Built-in ISO-to-USB flashing is currently implemented on Windows hosts.".into())
     }
 }
 
@@ -359,5 +583,7 @@ mod tests {
             args,
             vec!["--iso", "C:\\ISOs\\ubuntu.iso", "--filesystem", "FAT32", "--gui"]
         );
+        assert!(flash_iso_to_usb(None, "D:", "missing.iso", "wrong").is_err());
+        assert!(flash_iso_to_usb(None, "D:", "missing.iso", "FLASH USB").is_err());
     }
 }

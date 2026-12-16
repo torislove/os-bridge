@@ -1020,9 +1020,9 @@ function MacOsStyleSwitcher() {
                   </div>
                   <div className="grid gap-2.5 sm:grid-cols-3 text-[11px] text-slate-300">
                     <div className="rounded-2xl bg-white/[0.04] p-3">
-                      <div className="font-semibold text-sky-300">Step 1: USB + OS-Bridge</div>
-                      Put your Linux ISO on the pendrive with Rufus, then click{" "}
-                      <strong>Put OS-Bridge on This Pendrive</strong>.
+                      <div className="font-semibold text-sky-300">Step 1: Flash USB + OS-Bridge</div>
+                      Download Ryoku / Ubuntu ISO inside OS-Bridge, then click{" "}
+                      <strong>Flash + OS-Bridge (1 Click)</strong> using OS-Bridge&apos;s built-in USB flasher.
                     </div>
                     <div className="rounded-2xl bg-white/[0.04] p-3">
                       <div className="font-semibold text-emerald-300">Step 2: Carve Space</div>
@@ -1086,6 +1086,26 @@ function MacOsStyleSwitcher() {
                       </button>
                     </div>
                   </div>
+                </section>
+
+                {/* Clear Bootloader & Admin Explanation */}
+                <section className="liquid-glass rounded-3xl border border-white/10 p-5 space-y-2">
+                  <div className="text-sm font-bold text-white">
+                    How OS-Bridge Works at Bootloader &amp; Administrator Setup
+                  </div>
+                  <ul className="space-y-1.5 text-xs text-slate-300">
+                    <li>
+                      • <strong className="text-emerald-300">Admin Permission:</strong> Look at the top bar — when it shows green{" "}
+                      <strong>Admin Ready</strong>, you already have full Administrator privileges. (If it ever shows amber <em>Enable Admin</em>, click it once or right-click OS-Bridge → <em>Run as administrator</em>.)
+                    </li>
+                    <li>
+                      • <strong className="text-sky-300">Bootloader Install:</strong> Clicking <strong>Install to Startup Menu</strong> places{" "}
+                      <code>uefi-bridge.efi</code> onto your real EFI boot partition (backing up your stock bootloader safely) and puts OS-Bridge first in firmware boot order.
+                    </li>
+                    <li>
+                      • <strong className="text-violet-300">Always Ask (Zero Forced Default):</strong> At power-on or restart, OS-Bridge greets you full-screen with Windows 11, Ryoku/Ubuntu/CachyOS, and any plugged-in Bootable USB—with no countdown timer rushing you.
+                    </li>
+                  </ul>
                 </section>
 
                 <section className="liquid-glass rounded-3xl border border-white/15 p-5 space-y-2.5">

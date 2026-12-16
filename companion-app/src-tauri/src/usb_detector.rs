@@ -42,7 +42,7 @@ pub struct UsbInspectionReport {
 }
 
 /// Inspects all physically attached USB pendrives (`BusType = USB`), grouping multi-partition sticks
-/// (such as Rufus `NTFS + RUFUS_BOOT`) cleanly and generating tailored step-by-step guidance.
+/// (such as UEFI:NTFS + EFI boot partitions) cleanly and generating tailored step-by-step guidance.
 pub fn inspect_usb_drives() -> UsbInspectionReport {
     let _guard = USB_SCAN_LOCK.lock().ok();
     let dry_run = is_dry_run();
@@ -78,7 +78,7 @@ pub fn inspect_usb_drives() -> UsbInspectionReport {
         )
     } else {
         format!(
-            "Detected {} ({:.1} GB) — ready to turn into a bootable OS installer with Rufus.",
+            "Detected {} ({:.1} GB) — ready to turn into a bootable OS installer with OS-Bridge USB Maker.",
             drives[0].label, drives[0].size_gb
         )
     };
@@ -120,6 +120,7 @@ pub fn boot_from_usb_next(usb_id: &str) -> Result<String, String> {
 
     #[cfg(target_os = "windows")]
     {
+        let admin_now = crate::admin::check_admin_status().is_admin;
         if let Some(guid) = find_windows_firmware_usb_guid(&drive.label) {
             let bootseq = crate::cmd_exec::run_hidden_with_timeout(
                 "bcdedit",
@@ -137,9 +138,20 @@ pub fn boot_from_usb_next(usb_id: &str) -> Result<String, String> {
                     drive.label
                 ));
             }
+            return Err(format!(
+                "Windows bcdedit rejected BootNext for {guid}: {} {}",
+                bootseq.stderr.trim(),
+                bootseq.stdout.trim()
+            ));
+        }
+
+        if !admin_now {
+            return Err(
+                "Click 'Enable Admin' at the top of OS-Bridge first so Windows allows reading & setting the firmware USB BootNext entry.".into(),
+            );
         }
         return Err(
-            "Windows requires Run as Administrator for bcdedit BootNext on some motherboards. Right-click OS-Bridge -> Run as Administrator, OR restart and press your PC's Boot Menu key (F12/F11/F8) to pick this USB.".into(),
+            "Motherboard did not expose a USB/Removable firmware GUID in bcdedit. Restart normally — if OS-Bridge is installed at Startup, pick Bootable USB directly on screen (or press F12/F11).".into(),
         );
     }
 
@@ -296,9 +308,9 @@ pub fn inspect_usb_partition_group(
     ventoy_isos.sort();
 
     let created_by = if has_rufus_boot {
-        Some("Rufus (UEFI:NTFS Bootloader)".into())
+        Some("OS-Bridge / Dual-Partition UEFI:NTFS Bootloader".into())
     } else if is_ventoy {
-        Some("Ventoy Multi-ISO".into())
+        Some("Multi-ISO Bootable USB".into())
     } else {
         None
     };
@@ -345,26 +357,26 @@ pub fn inspect_usb_partition_group(
         } else {
             "Windows 11 / 10".to_string()
         };
-        let rufus_note = if has_rufus_boot {
-            "Created with Rufus (Main NTFS Setup + RUFUS_BOOT EFI partition)."
+        let uefi_note = if has_rufus_boot {
+            "Dual-partition UEFI:NTFS layout (Main NTFS Setup + FAT EFI boot partition)."
         } else {
             "Official Windows UEFI Setup USB."
         };
         (
             Some(format!(
                 "{win_name} Setup Installer{}",
-                if has_rufus_boot { " • Rufus UEFI:NTFS" } else { "" }
+                if has_rufus_boot { " • UEFI:NTFS Dual Partition" } else { "" }
             )),
             Some("windows".into()),
             "windows".into(),
             "windows".into(),
             format!("{disk_name} has {win_name} Installer"),
             vec![
-                format!("{rufus_note} Verified 64-bit UEFI Bootable ✓."),
-                "• Already running Windows? To dual-boot Linux, download Ubuntu / CachyOS / Fedora onto this pendrive using Rufus, then click Boot Pendrive Next.".into(),
+                format!("{uefi_note} Verified 64-bit UEFI Bootable ✓."),
+                "• Already running Windows? To dual-boot Linux, open 'Download & Install Linux' and use OS-Bridge's 1-click USB Flasher, then click Boot Pendrive Next.".into(),
                 "• Want to repair or reinstall Windows instead? Click 'Boot Pendrive Next' below.".into(),
             ],
-            "switch_to_linux_rufus".into(),
+            "switch_to_linux_osbridge".into(),
         )
     } else if let Some(ref linfo) = linux_info {
         let (did, dicon, dfam) = classify_os_string(linfo);
@@ -426,14 +438,14 @@ pub fn inspect_usb_partition_group(
             format!("{disk_name} is Empty / Normal USB Storage"),
             vec![
                 "No OS installer was found inside this pendrive yet.".into(),
-                "Pick Ubuntu, CachyOS, Fedora, or Windows in 'Flash Linux with Rufus' to make this pendrive bootable.".into(),
+                "Pick Ryoku, Ubuntu, CachyOS, Fedora, or Windows in 'OS-Bridge USB Maker' to make this pendrive bootable.".into(),
             ],
             "flash_linux".into(),
         )
     };
 
     let legacy_warning = if !uefi_bootable && partition_style.eq_ignore_ascii_case("MBR") && has_windows_sources {
-        Some("MBR Legacy format detected without EFI bootloader. Re-flash in Rufus with Partition Scheme = GPT for modern UEFI PCs.".into())
+        Some("MBR Legacy format detected without EFI bootloader. Re-flash with OS-Bridge USB Maker (GPT / UEFI) for modern UEFI PCs.".into())
     } else {
         None
     };
@@ -621,7 +633,7 @@ Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
 
 #[cfg(target_os = "windows")]
 fn find_windows_firmware_usb_guid(usb_label: &str) -> Option<String> {
-    let out = crate::cmd_exec::run_hidden_with_timeout("bcdedit", &["/enum", "firmware"], 2000).ok()?;
+    let out = crate::cmd_exec::run_hidden_with_timeout("bcdedit", &["/enum", "firmware"], 2500).ok()?;
     if !out.success {
         return None;
     }
@@ -633,7 +645,14 @@ fn find_windows_firmware_usb_guid(usb_label: &str) -> Option<String> {
             current_id = trimmed.split_whitespace().last().map(|s| s.to_string());
         } else if trimmed.to_ascii_lowercase().starts_with("description") {
             let desc_lc = trimmed.to_ascii_lowercase();
-            if desc_lc.contains("usb") || (!label_lc.is_empty() && desc_lc.contains(&label_lc)) {
+            if desc_lc.contains("usb")
+                || desc_lc.contains("removable")
+                || desc_lc.contains("flash")
+                || desc_lc.contains("pendrive")
+                || desc_lc.contains("sandisk")
+                || desc_lc.contains("kingston")
+                || (!label_lc.is_empty() && desc_lc.contains(&label_lc))
+            {
                 return current_id;
             }
         }
@@ -690,7 +709,7 @@ mod tests {
         assert_eq!(rep.detected_os_icon, "windows");
         assert_eq!(rep.detected_os_family, "windows");
         assert!(rep.detected_payload.unwrap().contains("Windows 11"));
-        assert!(rep.created_by.unwrap().contains("Rufus"));
+        assert!(rep.created_by.unwrap().contains("UEFI:NTFS"));
         assert!(!rep.guide_steps.is_empty());
 
         // Simulate Ventoy + OSBridge attach bundle

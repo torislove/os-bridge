@@ -32,12 +32,17 @@ impl EspSession {
 
         #[cfg(target_os = "windows")]
         {
-            // Check if already mounted first
-            for letter in ["S:", "Z:", "Y:", "X:"] {
-                let candidate = PathBuf::from(format!("{letter}\\EFI"));
-                if candidate.exists() {
+            // Check ALL already-mounted letters (e.g. N:, S:, Z:) for the real Windows EFI Boot Manager first
+            for ch in 'A'..='Z' {
+                if ch == 'C' {
+                    continue;
+                }
+                let root = PathBuf::from(format!("{ch}:\\"));
+                if root.join("EFI").join("Microsoft").join("Boot").join("bootmgfw.efi").exists()
+                    || root.join("EFI").join("OSBridge").exists()
+                {
                     return Self {
-                        root: PathBuf::from(format!("{letter}\\")),
+                        root,
                         temp_drive: None,
                         _lock: lock,
                     };

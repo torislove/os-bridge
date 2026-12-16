@@ -49,8 +49,8 @@ use partition::{
 };
 use peripherals::{inspect_all_peripherals, PeripheralsReport};
 use rufus_bridge::{
-    bundle_os_bridge_on_usb, detect_rufus, format_usb_for_linux, install_rufus_via_winget,
-    launch_rufus, RufusStatus,
+    bundle_os_bridge_on_usb, detect_rufus, flash_iso_to_usb, format_usb_for_linux,
+    install_rufus_via_winget, launch_rufus, RufusStatus,
 };
 use serde::Serialize;
 use switch::{
@@ -451,6 +451,16 @@ async fn format_usb_for_linux_cmd(usb_id: String, confirm_phrase: String) -> Res
 }
 
 #[tauri::command]
+async fn flash_iso_to_usb_cmd(
+    app: tauri::AppHandle,
+    usb_id: String,
+    iso_path: String,
+    confirm_phrase: String,
+) -> Result<String, String> {
+    run_bg_res(move || flash_iso_to_usb(Some(&app), &usb_id, &iso_path, &confirm_phrase)).await
+}
+
+#[tauri::command]
 async fn get_bitlocker_key_cmd() -> Result<String, String> {
     run_bg_res(get_bitlocker_recovery_key).await
 }
@@ -725,6 +735,7 @@ pub fn run() {
             preview_shrink_cmd,
             execute_safe_shrink_cmd,
             format_usb_for_linux_cmd,
+            flash_iso_to_usb_cmd,
             get_bitlocker_key_cmd,
             suspend_bitlocker_cmd,
             list_distro_catalog_cmd,

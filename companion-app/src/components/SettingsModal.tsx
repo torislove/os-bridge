@@ -707,7 +707,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-sky-300">
                     <Usb className="h-4 w-4" />
-                    Install a New OS Safely (Rufus, Bootable USB &amp; Auto-Partition)
+                    Install a New OS Safely (OS-Bridge USB Maker &amp; Auto-Partition)
                   </div>
                   {onOpenInstaller && (
                     <button

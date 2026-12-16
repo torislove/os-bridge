@@ -366,6 +366,13 @@ export interface ExistingIsoInfo {
   size_gb: number;
 }
 
+export interface UsbFlashProgress {
+  step: number;
+  total_steps: number;
+  stage: string;
+  message: string;
+}
+
 export interface IsoProgressEvent {
   distro_id: string;
   filename: string;

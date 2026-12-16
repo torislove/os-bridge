@@ -739,9 +739,9 @@ export async function detectRufus(): Promise<RufusStatus> {
       platform_supported: true,
       winget_available: true,
       license_note:
-        "Rufus (GPLv3) runs as a standalone external app alongside MIT OS-Bridge.",
+        "OS-Bridge Built-In USB Maker handles FAT32 GPT flashing natively under MIT.",
       message:
-        "Install official Rufus in 1 click via winget or place rufus.exe in Downloads.",
+        "Use OS-Bridge's built-in 1-click USB Flasher right inside Step 2.",
     };
   }
   return invoke<RufusStatus>("detect_rufus_cmd");
@@ -749,14 +749,14 @@ export async function detectRufus(): Promise<RufusStatus> {
 
 export async function launchRufus(isoPath?: string): Promise<string> {
   if (!isTauriRuntime()) {
-    return `[Preview] Launched Rufus pre-loaded with ${isoPath || "selected ISO"} (--filesystem FAT32 --gui).`;
+    return `[Preview] OS-Bridge USB Maker ready with ${isoPath || "selected ISO"} (GPT FAT32 UEFI).`;
   }
   return invoke<string>("launch_rufus_cmd", { isoPath: isoPath || null });
 }
 
 export async function installRufusViaWinget(): Promise<string> {
   if (!isTauriRuntime()) {
-    return "[Preview] Installed official signed Rufus via winget.";
+    return "[Preview] OS-Bridge USB Maker helper ready.";
   }
   return invoke<string>("install_rufus_winget_cmd");
 }
@@ -824,6 +824,17 @@ export async function formatUsbForLinux(
     return `Formatted ${usbId} to FAT32 Linux USB cleanly.`;
   }
   return invoke<string>("format_usb_for_linux_cmd", { usbId, confirmPhrase });
+}
+
+export async function flashIsoToUsb(
+  usbId: string,
+  isoPath: string,
+  confirmPhrase: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `Flashed ${isoPath} onto ${usbId} with OS-Bridge inside.`;
+  }
+  return invoke<string>("flash_iso_to_usb_cmd", { usbId, isoPath, confirmPhrase });
 }
 
 export async function getBitLockerKey(): Promise<string> {

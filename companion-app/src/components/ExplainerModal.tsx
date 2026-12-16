@@ -28,7 +28,7 @@ interface ExplainerModalProps {
 const TABS = [
   { id: "boot", label: "1. Power On & Switch", icon: Power },
   { id: "ram", label: "2. Keep Apps Open", icon: Layers },
-  { id: "usb", label: "3. Rufus, USB & Partition", icon: Usb },
+  { id: "usb", label: "3. OS-Bridge USB & Partition", icon: Usb },
   { id: "hw", label: "4. Wi-Fi, Bluetooth & Keys", icon: Wifi },
   { id: "safe", label: "5. Pause & Safe Uninstall", icon: ShieldCheck },
 ] as const;
@@ -305,7 +305,7 @@ export const ExplainerModal: React.FC<ExplainerModalProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-semibold text-white">
-                    Interactive Auto-Partition + Rufus Pendrive Simulator
+                    Interactive Auto-Partition + OS-Bridge USB Maker Simulator
                   </h3>
                   <p className="text-xs text-slate-400">
                     Slide to preview how OS-Bridge safely makes room without touching your files or recovery partition.
@@ -364,7 +364,7 @@ export const ExplainerModal: React.FC<ExplainerModalProps> = ({
                 </div>
                 <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2">
                   <Usb className="h-4 w-4 shrink-0 text-sky-400" />
-                  <span>Rufus Pre-Filled ISO + Auto-Detect</span>
+                  <span>OS-Bridge Built-in USB Flasher + Auto-Detect</span>
                 </div>
                 <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2">
                   <HardDrive className="h-4 w-4 shrink-0 text-violet-400" />
@@ -490,7 +490,7 @@ export const ExplainerModal: React.FC<ExplainerModalProps> = ({
               className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 px-4 py-2 text-xs font-semibold text-emerald-200 ring-1 ring-emerald-400/30 transition hover:bg-emerald-500/30"
             >
               <Usb className="h-3.5 w-3.5" />
-              Open USB, Rufus &amp; Partition Wizard
+              Open OS-Bridge USB &amp; Partition Wizard
             </button>
           ) : (
             <span />

@@ -3,19 +3,19 @@
 > **Crafted with ❤️ from India by [Kadiyala Manoj](https://github.com/torislove/os-bridge) • 📞 +91 9346793364**  
 > **Open-Source (MIT License)** — Built for **Windows 11/10**, **Ubuntu**, **CachyOS**, **Arch**, **Fedora**, **Debian**, **Linux Mint**, and **Bootable USBs**.
 
-OS-Bridge replaces fragile dual-boot menus and confusing BIOS keys (`F12` / `DEL`) with a **2560×1440 macOS-inspired Liquid Glass startup picker**, a **cross-platform Tauri v2 desktop & tray app**, **keep-apps-open switching**, **automatic Wi-Fi & Bluetooth pairing sync**, **Rufus & bootable USB detection**, and a **7-gate non-destructive auto-partitioner**.
+OS-Bridge replaces fragile dual-boot menus and confusing BIOS keys (`F12` / `DEL`) with a **2560×1440 macOS-inspired Liquid Glass startup picker**, a **cross-platform Tauri v2 desktop & tray app**, **keep-apps-open switching**, **automatic Wi-Fi & Bluetooth pairing sync**, **built-in 1-click OS-Bridge USB Maker & bootable USB detection**, and a **7-gate non-destructive auto-partitioner**.
 
 ---
 
 ## ✨ Why OS-Bridge vs. Existing Tools?
 
-| Feature / Capability | **OS-Bridge (MIT)** | rEFInd | Clover | EasyUEFI | Grub2Win | Rufus / Ventoy |
+| Feature / Capability | **OS-Bridge (MIT)** | rEFInd | Clover | EasyUEFI | Grub2Win | External USB Flashers |
 |---|---|---|---|---|---|---|
 | **Bare-Metal 2560×1440 Squircle UEFI Menu** | ✅ | ✅ | ✅ | ❌ | ❌ (Text/Legacy) | ❌ |
 | **Desktop & Tray Companion App (Win + Linux)** | ✅ Liquid Glass | ❌ | ❌ | ⚠️ Win NVRAM only | ⚠️ Win only | ⚠️ Flasher only |
 | **Switch & Keep Apps Open (Hibernate Vault)** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | **Bootable Pendrive Detection + 1-Click USB Reboot** | ✅ | ⚠️ Boot only | ⚠️ Boot only | ❌ | ❌ | ❌ |
-| **Rufus Bridge + 7-Gate Safe Auto-Partitioning** | ✅ | ❌ | ❌ | ❌ | ❌ | ⚠️ Flash only |
+| **Built-In 1-Click USB Maker + 7-Gate Safe Auto-Partitioning** | ✅ | ❌ | ❌ | ❌ | ❌ | ⚠️ Flash only |
 | **Wi-Fi (`D3cold` Fix) & Bluetooth Key Sync** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | **1-Click Safe Pause / Deactivate (Keep Settings)** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | **Reversible Stage-1 OS Quarantine & Uninstall** | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
@@ -37,9 +37,9 @@ flowchart LR
 - **At Power-On:** OS-Bridge appears automatically with clean squircle icons, keyboard arrows (`25ms` fast polling), and mouse/touch support. Picking Linux boots directly using **0 MB of Windows RAM**.
 - **Mid-Session ("Keep Apps Open"):** Click **Switch & Keep Apps Open** to freeze your current OS RAM safely to disk (`powercfg /h` + RTC wake on Windows, `HibernateMode=reboot` on Linux) and wake directly inside the other OS. OS-Bridge locks Windows NTFS drives on Linux whenever Windows is paused so shared files can never corrupt.
 
-### 2. Rufus Integration, Bootable Pendrive Detection & 1-Click USB Reboot
-- **Bootable Pendrive Detector (`usb_detector.rs`):** Plug in any USB pendrive and OS-Bridge safely inspects it read-only (`\EFI\BOOT\BOOTX64.EFI`, **Ventoy** `.iso` files, Windows `install.wim`/`esd`, Ubuntu `casper`, Arch/CachyOS, Fedora), warns if a drive is legacy MBR-only, and offers **1-Click Boot Pendrive Next** (`BootNext`)—no more mashing `F12` at startup!
-- **Rufus Bridge (`rufus_bridge.rs`):** Respects Rufus's **GPLv3** license alongside OS-Bridge's **MIT** license by launching official portable `rufus.exe` out-of-process pre-filled with your `.iso` (`--iso ... --filesystem FAT32 --gui`), and automatically copies OS-Bridge's `OSBridge/attach-linux.sh` + Wi-Fi/BT keys onto your USB.
+### 2. OS-Bridge Built-In USB Maker, Bootable Pendrive Detection & 1-Click USB Reboot
+- **Bootable Pendrive Detector (`usb_detector.rs`):** Plug in any USB pendrive and OS-Bridge safely inspects it read-only (`\EFI\BOOT\BOOTX64.EFI`, Multi-ISO sticks, Windows `install.wim`/`esd`, Ryoku/NixOS, Ubuntu `casper`, Arch/CachyOS, Fedora), warns if a drive is legacy MBR-only, and offers **1-Click Boot Pendrive Next** (`BootNext`)—no more mashing `F12` at startup!
+- **OS-Bridge Built-In USB Flasher (`flash_iso_to_usb`):** Formats your selected pendrive cleanly to GPT + FAT32 natively inside Windows, copies Linux ISO boot files, and automatically bundles `uefi-bridge.efi`, `attach-linux.sh`, and Wi-Fi/Bluetooth keys onto the USB in 1 click.
 
 ### 3. Safe Non-Destructive Auto-Partitioning (`partition.rs`)
 Every resize passes **7 Mandatory Safety Gates** and renders an interactive **Before / After Storage Bar** before touching your disk:
