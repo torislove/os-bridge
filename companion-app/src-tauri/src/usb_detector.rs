@@ -275,7 +275,11 @@ pub fn inspect_usb_partition_group(
             }
         }
 
-        if linux_info.is_none() {
+        if label.to_ascii_uppercase().contains("RYOKU") {
+            linux_info = Some("Ryoku Linux (NixOS Wayland)".into());
+        } else if root.join("nix-store.squashfs").exists() || label.to_ascii_uppercase().contains("NIXOS") {
+            linux_info = Some("Ryoku / NixOS Linux".into());
+        } else if linux_info.is_none() {
             if let Ok(info) = fs::read_to_string(root.join(".disk").join("info")) {
                 let t = info.trim();
                 if !t.is_empty() {

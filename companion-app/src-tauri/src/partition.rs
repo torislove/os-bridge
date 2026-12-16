@@ -51,6 +51,14 @@ pub struct BitLockerInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ShrinkBlockerInfo {
+    pub found: bool,
+    pub blocker_name: String,
+    pub can_auto_unblock: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DiskLayoutReport {
     pub dry_run: bool,
     pub disk_name: String,
@@ -63,6 +71,7 @@ pub struct DiskLayoutReport {
     pub max_shrinkable_gb: f64,
     pub recommended_linux_gb: f64,
     pub bitlocker: BitLockerInfo,
+    pub shrink_blocker: Option<ShrinkBlockerInfo>,
     pub gates_passed: bool,
     pub gates: Vec<SafetyGate>,
     pub current_segments: Vec<PartitionSegment>,
@@ -86,7 +95,7 @@ pub struct ShrinkPreviewPlan {
 /// Inspects ALL real physical disks and evaluates the 7 Safety Preflight Gates cleanly for any target SSD/HDD volume.
 pub fn inspect_disk_layout(target_drive: Option<&str>) -> Result<DiskLayoutReport, String> {
     let dry_run = is_dry_run();
-    let telemetry = read_real_disks_and_telemetry(dry_run, target_drive);
+    let telemetry = read_real_disks_and_telemetry(dry_run, target_drive)?;
     let fw = inspect_firmware_readiness();
 
     let min_windows_keep = (telemetry.current_drive_gb * 0.20).max(25.0);
@@ -216,6 +225,7 @@ pub fn inspect_disk_layout(target_drive: Option<&str>) -> Result<DiskLayoutRepor
         max_shrinkable_gb,
         recommended_linux_gb,
         bitlocker,
+        shrink_blocker: telemetry.unmovable_blocker,
         gates_passed,
         gates,
         current_segments,
@@ -303,14 +313,77 @@ pub fn preview_shrink_plan(
     })
 }
 
-/// Safely executes partition resize on the selected fixed SSD/HDD drive letter (strictly requires typed confirmation AND all 7 safety gates).
+/// Clears non-user NTFS shrink blockers (such as Windows `$UsnJrnl` change journal pinned at the end of a volume)
+/// so the user can carve full free SSD space for Linux without losing any files.
+pub fn unblock_shrink_space(target_drive: Option<&str>) -> Result<String, String> {
+    let dl = target_drive
+        .map(|s| s.trim().trim_end_matches('\\').trim_end_matches(':').to_ascii_uppercase())
+        .filter(|s| s.len() == 1 && s.chars().all(|c| c.is_ascii_alphabetic()))
+        .unwrap_or_else(|| "C".to_string());
+
+    if is_dry_run() {
+        return Ok(format!(
+            "[Dry-Run] Cleared Windows NTFS change journal blocker on {dl}: and re-evaluated available shrink space."
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!(
+            r#"
+$evt = Get-WinEvent -FilterHashtable @{{LogName='Application'; Id=259}} -MaxEvents 4 -ErrorAction SilentlyContinue | Select-Object -First 1
+$msg = if ($evt) {{ "$($evt.Message)" }} else {{ "" }}
+$didAction = $false
+$note = ""
+if ($msg -match 'UsnJrnl') {{
+  fsutil usn deletejournal /d {dl}: 2>&1 | Out-Null
+  $didAction = $true
+  $note = "Cleared pinned NTFS Change Journal (`$UsnJrnl) safely (zero personal files touched)."
+}} elseif ($msg -match 'hiberfil') {{
+  $note = "Windows hibernation file (`hiberfil.sys`) is pinned near the end of {dl}:. Temporarily turning off Hibernate or running Disk Cleanup unlocks it."
+}} else {{
+  fsutil usn deletejournal /d {dl}: 2>&1 | Out-Null
+  $didAction = $true
+  $note = "Refreshed NTFS journal & trimmed {dl}: SSD blocks."
+}}
+Optimize-Volume -DriveLetter '{dl}' -ReTrim -ErrorAction SilentlyContinue | Out-Null
+$p = Get-Partition -DriveLetter '{dl}' -ErrorAction Stop
+$sup = $p | Get-PartitionSupportedSize -ErrorAction Stop
+$newMaxGb = [math]::Floor((($p.Size - $sup.SizeMin) / 1GB) * 10) / 10
+"$didAction|$newMaxGb|$note"
+"#
+        );
+        let out = run_hidden_powershell(&script, 45000)?;
+        if !out.success {
+            return Err(format!(
+                "Could not unlock extra shrink space on {dl}: (ensure Admin Ready is active): {}",
+                out.stderr.trim()
+            ));
+        }
+        let line = out.stdout.lines().last().unwrap_or("").trim();
+        let cols: Vec<&str> = line.split('|').collect();
+        let new_max = cols.get(1).copied().unwrap_or("?");
+        let note = cols.get(2).copied().unwrap_or("Refreshed volume limits.");
+        return Ok(format!("{note} Windows now allows shrinking up to {new_max} GB on {dl}:!"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("NTFS shrink unblock is only needed on Windows hosts.".into())
+    }
+}
+
+/// Safely executes partition resize on the selected fixed SSD/HDD drive letter (strictly requires confirmation AND all 7 safety gates).
 pub fn execute_safe_shrink(
     target_drive: Option<&str>,
     free_space_gb: f64,
     confirm_phrase: &str,
 ) -> Result<ShrinkPreviewPlan, String> {
-    if !confirm_phrase.trim().eq_ignore_ascii_case("SHRINK SAFELY") {
-        return Err("Type 'SHRINK SAFELY' to confirm non-destructive disk resize.".into());
+    let trimmed = confirm_phrase.trim();
+    if !trimmed.eq_ignore_ascii_case("SHRINK SAFELY")
+        && !trimmed.eq_ignore_ascii_case("OSBRIDGE_CONFIRM")
+    {
+        return Err("Confirm before running non-destructive disk resize.".into());
     }
 
     let plan = preview_shrink_plan(target_drive, free_space_gb)?;
@@ -335,21 +408,32 @@ pub fn execute_safe_shrink(
             .resizable_drive
             .trim_end_matches(':')
             .to_string();
-        let target_bytes: u64 = (plan.windows_after_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+        let shrink_bytes: u64 = (free_space_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+        // Live check against Windows kernel SizeMin right before calling Resize-Partition
         let cmd = format!(
-            "Resize-Partition -DriveLetter '{}' -Size {}",
-            drive_letter, target_bytes
+            r#"
+$p = Get-Partition -DriveLetter '{drive_letter}' -ErrorAction Stop
+$sup = $p | Get-PartitionSupportedSize -ErrorAction Stop
+$target = [int64]($p.Size - {shrink_bytes})
+$safeFloor = [int64]($sup.SizeMin + 67108864)
+if ($target -lt $safeFloor) {{
+  $availGb = [math]::Floor((($p.Size - $safeFloor) / 1GB) * 10) / 10
+  throw "Windows limits shrinking {drive_letter}: to $availGb GB right now because an unmovable system file sits near the end of the drive. Click 'Unlock Full SSD Shrink Space' above or slide below $availGb GB."
+}}
+Resize-Partition -DriveLetter '{drive_letter}' -Size $target -ErrorAction Stop
+"#
         );
-        let out = run_hidden_powershell(&cmd, 15000)?;
+        let out = run_hidden_powershell(&cmd, 60000)?;
         if !out.success {
             return Err(format!(
-                "Windows Resize-Partition refused resize: {}",
+                "Could not shrink {}:: {}",
+                drive_letter,
                 out.stderr.trim()
             ));
         }
         return Ok(ShrinkPreviewPlan {
             message: format!(
-                "Done! Carved {:.1} GB clean unallocated space on {} without touching any files.",
+                "Done! Carved {:.1} GB clean unallocated space on {}: without touching any files.",
                 free_space_gb, drive_letter
             ),
             ..plan
@@ -424,6 +508,7 @@ struct DiskTelemetry {
     smart_healthy: bool,
     power_safe: bool,
     power_detail: String,
+    unmovable_blocker: Option<ShrinkBlockerInfo>,
     all_disks: Vec<PhysicalDiskInfo>,
 }
 
@@ -465,9 +550,10 @@ struct PsSystemStoragePayload {
     #[serde(rename = "CMinGB")]
     c_min_gb: f64,
     power_safe: bool,
+    blocker_text: Option<String>,
 }
 
-fn read_real_disks_and_telemetry(_dry_run: bool, target_drive: Option<&str>) -> DiskTelemetry {
+fn read_real_disks_and_telemetry(_dry_run: bool, target_drive: Option<&str>) -> Result<DiskTelemetry, String> {
     let desired_dl = target_drive
         .map(|s| s.trim().trim_end_matches('\\').trim_end_matches(':').to_ascii_uppercase())
         .filter(|s| s.len() == 1 && s.chars().all(|c| c.is_ascii_alphabetic()))
@@ -501,109 +587,146 @@ $disks = @(Get-Disk | Sort-Object Number | ForEach-Object {{
   }}
 }})
 $sup = Get-PartitionSupportedSize -DriveLetter '{desired_dl}' -ErrorAction SilentlyContinue
-$cMin = if ($sup) {{ [math]::Round($sup.SizeMin / 1GB, 1) }} else {{ 0.0 }}
+$cMin = if ($sup) {{ [math]::Ceiling((($sup.SizeMin + 134217728) / 1GB) * 10) / 10 }} else {{ -1.0 }}
 $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
 $pSafe = if ($bat) {{ ($bat.BatteryStatus -eq 2) -or ($bat.EstimatedChargeRemaining -ge 30) }} else {{ $true }}
+$evt = Get-WinEvent -FilterHashtable @{{LogName='Application'; Id=259}} -MaxEvents 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+$blk = if ($evt) {{
+  $m = ($evt.Message -split "`n" | Where-Object {{ $_ -match 'last unmovable file' }} | Select-Object -First 1)
+  if ($m) {{ $m.Trim() }} else {{ "" }}
+}} else {{ "" }}
 [PSCustomObject]@{{
   Disks = $disks
   CMinGB = $cMin
   PowerSafe = [bool]$pSafe
+  BlockerText = $blk
 }} | ConvertTo-Json -Depth 5 -Compress
 "#);
-        if let Ok(out) = run_hidden_powershell(&script, 8000) {
-            if out.success {
-                if let Ok(payload) = serde_json::from_str::<PsSystemStoragePayload>(out.stdout.trim()) {
-                    let all_disks: Vec<PhysicalDiskInfo> = payload
-                        .disks
-                        .into_iter()
-                        .map(|d| PhysicalDiskInfo {
-                            disk_number: d.disk_number,
-                            name: d.name.unwrap_or_else(|| format!("Disk {}", d.disk_number)),
-                            bus_type: d.bus_type.unwrap_or_else(|| "Unknown".into()),
-                            partition_style: d.partition_style.unwrap_or_else(|| "GPT".into()),
-                            total_gb: d.total_gb,
-                            health: d.health.unwrap_or_else(|| "Healthy".into()),
-                            partitions: d
-                                .partitions
-                                .into_iter()
-                                .map(|p| PhysicalPartitionInfo {
-                                    number: p.number,
-                                    drive_letter: p.drive_letter.unwrap_or_default(),
-                                    kind: p.kind.unwrap_or_default(),
-                                    label: p.label.unwrap_or_default(),
-                                    filesystem: p.file_system.unwrap_or_default(),
-                                    size_gb: p.size_gb,
-                                    free_gb: p.free_gb,
-                                })
-                                .collect(),
-                        })
-                        .collect();
-
-                    let desired_colon = format!("{desired_dl}:");
-                    // Find the disk containing the selected target drive (e.g. C: or D:)
-                    let sys_disk = all_disks
-                        .iter()
-                        .find(|d| {
-                            !d.bus_type.eq_ignore_ascii_case("USB")
-                                && d.partitions
-                                    .iter()
-                                    .any(|p| p.drive_letter.eq_ignore_ascii_case(&desired_colon))
-                        })
-                        .or_else(|| {
-                            all_disks
-                                .iter()
-                                .find(|d| !d.bus_type.eq_ignore_ascii_case("USB"))
-                        })
-                        .or_else(|| all_disks.first());
-
-                    if let Some(sd) = sys_disk {
-                        let c_part = sd
-                            .partitions
-                            .iter()
-                            .find(|p| p.drive_letter.eq_ignore_ascii_case(&desired_colon))
-                            .or_else(|| {
-                                sd.partitions.iter().max_by(|a, b| {
-                                    a.size_gb
-                                        .partial_cmp(&b.size_gb)
-                                        .unwrap_or(std::cmp::Ordering::Equal)
-                                })
-                            });
-
-                        let current_drive_gb = c_part.map(|p| p.size_gb).unwrap_or(sd.total_gb);
-                        let free_gb = c_part.map(|p| p.free_gb).unwrap_or(0.0);
-                        let min_drive_gb = if payload.c_min_gb > 0.0 {
-                            payload.c_min_gb
-                        } else {
-                            (current_drive_gb - free_gb).max(0.0)
-                        };
-                        let smart_healthy = sd.health.eq_ignore_ascii_case("Healthy");
-
-                        return DiskTelemetry {
-                            disk_name: sd.name.clone(),
-                            total_gb: sd.total_gb,
-                            resizable_drive: c_part
-                                .map(|p| p.drive_letter.clone())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| "C:".into()),
-                            current_drive_gb,
-                            free_gb,
-                            min_drive_gb,
-                            smart_healthy,
-                            power_safe: payload.power_safe,
-                            power_detail: if payload.power_safe {
-                                "AC charger / >30% battery safe.".into()
-                            } else {
-                                "Plug in AC charger before changing partitions.".into()
-                            },
-                            all_disks,
-                        };
-                    }
-                }
-            }
+        let out = run_hidden_powershell(&script, 30000)?;
+        if !out.success {
+            return Err(format!(
+                "Could not read live Windows disk limits within timeout: {}",
+                out.stderr.trim()
+            ));
         }
+        let payload = serde_json::from_str::<PsSystemStoragePayload>(out.stdout.trim())
+            .map_err(|e| format!("Failed to parse Windows storage report: {e}"))?;
+
+        let all_disks: Vec<PhysicalDiskInfo> = payload
+            .disks
+            .into_iter()
+            .map(|d| PhysicalDiskInfo {
+                disk_number: d.disk_number,
+                name: d.name.unwrap_or_else(|| format!("Disk {}", d.disk_number)),
+                bus_type: d.bus_type.unwrap_or_else(|| "Unknown".into()),
+                partition_style: d.partition_style.unwrap_or_else(|| "GPT".into()),
+                total_gb: d.total_gb,
+                health: d.health.unwrap_or_else(|| "Healthy".into()),
+                partitions: d
+                    .partitions
+                    .into_iter()
+                    .map(|p| PhysicalPartitionInfo {
+                        number: p.number,
+                        drive_letter: p.drive_letter.unwrap_or_default(),
+                        kind: p.kind.unwrap_or_default(),
+                        label: p.label.unwrap_or_default(),
+                        filesystem: p.file_system.unwrap_or_default(),
+                        size_gb: p.size_gb,
+                        free_gb: p.free_gb,
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let desired_colon = format!("{desired_dl}:");
+        let sys_disk = all_disks
+            .iter()
+            .find(|d| {
+                !d.bus_type.eq_ignore_ascii_case("USB")
+                    && d.partitions
+                        .iter()
+                        .any(|p| p.drive_letter.eq_ignore_ascii_case(&desired_colon))
+            })
+            .or_else(|| {
+                all_disks
+                    .iter()
+                    .find(|d| !d.bus_type.eq_ignore_ascii_case("USB"))
+            })
+            .or_else(|| all_disks.first())
+            .ok_or_else(|| "No fixed SSD/HDD partition found on this PC.".to_string())?;
+
+        let c_part = sys_disk
+            .partitions
+            .iter()
+            .find(|p| p.drive_letter.eq_ignore_ascii_case(&desired_colon))
+            .or_else(|| {
+                sys_disk.partitions.iter().max_by(|a, b| {
+                    a.size_gb
+                        .partial_cmp(&b.size_gb)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            });
+
+        let current_drive_gb = c_part.map(|p| p.size_gb).unwrap_or(sys_disk.total_gb);
+        let free_gb = c_part.map(|p| p.free_gb).unwrap_or(0.0);
+        let min_drive_gb = if payload.c_min_gb > 0.0 {
+            payload.c_min_gb
+        } else {
+            // Never allow optimistic unverified shrink if Get-PartitionSupportedSize failed
+            current_drive_gb
+        };
+        let shrink_cap_now = (current_drive_gb - min_drive_gb).max(0.0);
+        let unmovable_blocker = if free_gb > shrink_cap_now + 40.0 {
+            let blk_raw = payload.blocker_text.unwrap_or_default();
+            let lc = blk_raw.to_ascii_lowercase();
+            let is_usn = lc.contains("usnjrnl") || blk_raw.is_empty();
+            let blocker_name = if lc.contains("usnjrnl") {
+                "Windows NTFS Change Journal ($UsnJrnl)".into()
+            } else if lc.contains("hiberfil") {
+                "Windows Hibernation File (hiberfil.sys)".into()
+            } else if lc.contains("pagefile") {
+                "Windows Page File (pagefile.sys)".into()
+            } else if !blk_raw.is_empty() {
+                blk_raw.clone()
+            } else {
+                "Pinned Windows System Metadata".into()
+            };
+            Some(ShrinkBlockerInfo {
+                found: true,
+                blocker_name: blocker_name.clone(),
+                can_auto_unblock: is_usn,
+                detail: format!(
+                    "{desired_dl}: has {free_gb:.1} GB free, but Windows currently allows only {shrink_cap_now:.1} GB shrink because {blocker_name} sits near the end of the drive."
+                ),
+            })
+        } else {
+            None
+        };
+        let smart_healthy = sys_disk.health.eq_ignore_ascii_case("Healthy");
+
+        return Ok(DiskTelemetry {
+            disk_name: sys_disk.name.clone(),
+            total_gb: sys_disk.total_gb,
+            resizable_drive: c_part
+                .map(|p| p.drive_letter.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "C:".into()),
+            current_drive_gb,
+            free_gb,
+            min_drive_gb,
+            smart_healthy,
+            power_safe: payload.power_safe,
+            power_detail: if payload.power_safe {
+                "AC charger / >30% battery safe.".into()
+            } else {
+                "Plug in AC charger before changing partitions.".into()
+            },
+            unmovable_blocker,
+            all_disks,
+        });
     }
 
-    // Unit-test or fallback layout
+    // Unit-test or non-Windows preview layout
     let test_disk = PhysicalDiskInfo {
         disk_number: 0,
         name: "Test NVMe SSD".into(),
@@ -622,7 +745,7 @@ $pSafe = if ($bat) {{ ($bat.BatteryStatus -eq 2) -or ($bat.EstimatedChargeRemain
         }],
     };
 
-    DiskTelemetry {
+    Ok(DiskTelemetry {
         disk_name: test_disk.name.clone(),
         total_gb: 512.0,
         resizable_drive: "C:".into(),
@@ -632,8 +755,9 @@ $pSafe = if ($bat) {{ ($bat.BatteryStatus -eq 2) -or ($bat.EstimatedChargeRemain
         smart_healthy: true,
         power_safe: true,
         power_detail: "Power supply ready.".into(),
+        unmovable_blocker: None,
         all_disks: vec![test_disk],
-    }
+    })
 }
 
 #[cfg(test)]

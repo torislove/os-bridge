@@ -279,7 +279,12 @@ Get-Partition -DiskNumber {disk_num} -ErrorAction SilentlyContinue | Where-Objec
     let _ = fs::remove_file(&dp_path);
 
     let dp_res = dp_out?;
-    if !dp_res.success {
+    let dp_lc = dp_res.stdout.to_ascii_lowercase();
+    let dp_failed = !dp_res.success
+        || dp_lc.contains("virtual disk service error")
+        || dp_lc.contains("diskpart has encountered an error")
+        || dp_lc.contains("is not valid");
+    if dp_failed {
         // Retry once via PowerShell Clear-Disk + Format-Volume in case diskpart exited cleanly mid-assign
         let fallback_ps = format!(
             r#"

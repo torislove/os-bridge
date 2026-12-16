@@ -45,7 +45,7 @@ use os_manager::{
 };
 use partition::{
     execute_safe_shrink, get_bitlocker_recovery_key, inspect_disk_layout, preview_shrink_plan,
-    suspend_bitlocker_once, DiskLayoutReport, ShrinkPreviewPlan,
+    suspend_bitlocker_once, unblock_shrink_space, DiskLayoutReport, ShrinkPreviewPlan,
 };
 use peripherals::{inspect_all_peripherals, PeripheralsReport};
 use rufus_bridge::{
@@ -446,6 +446,11 @@ async fn execute_safe_shrink_cmd(
 }
 
 #[tauri::command]
+async fn unblock_shrink_space_cmd(target_drive: Option<String>) -> Result<String, String> {
+    run_bg_res(move || unblock_shrink_space(target_drive.as_deref())).await
+}
+
+#[tauri::command]
 async fn format_usb_for_linux_cmd(usb_id: String, confirm_phrase: String) -> Result<String, String> {
     run_bg_res(move || format_usb_for_linux(&usb_id, &confirm_phrase)).await
 }
@@ -734,6 +739,7 @@ pub fn run() {
             inspect_disk_layout_cmd,
             preview_shrink_cmd,
             execute_safe_shrink_cmd,
+            unblock_shrink_space_cmd,
             format_usb_for_linux_cmd,
             flash_iso_to_usb_cmd,
             get_bitlocker_key_cmd,

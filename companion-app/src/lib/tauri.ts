@@ -788,6 +788,7 @@ export async function inspectDiskLayout(targetDrive?: string): Promise<DiskLayou
         status_label: "BitLocker Off",
         detail: "Open in desktop app to inspect live BitLocker status.",
       },
+      shrink_blocker: null,
       gates_passed: true,
       gates: [],
       current_segments: [],
@@ -816,6 +817,15 @@ export async function relaunchAsAdmin(): Promise<string> {
     return "Open Windows app to elevate.";
   }
   return invoke<string>("relaunch_as_admin_cmd");
+}
+
+export async function unblockShrinkSpace(targetDrive?: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `[Preview] Cleared NTFS journal blocker on ${targetDrive || "C:"}; full free SSD space is now available to shrink.`;
+  }
+  return invoke<string>("unblock_shrink_space_cmd", {
+    targetDrive: targetDrive || null,
+  });
 }
 
 export async function formatUsbForLinux(

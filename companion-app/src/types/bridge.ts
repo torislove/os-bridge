@@ -390,6 +390,13 @@ export interface IsoProgressEvent {
   message: string;
 }
 
+export interface ShrinkBlockerInfo {
+  found: boolean;
+  blocker_name: string;
+  can_auto_unblock: boolean;
+  detail: string;
+}
+
 export interface DiskLayoutReport {
   dry_run: boolean;
   disk_name: string;
@@ -402,6 +409,7 @@ export interface DiskLayoutReport {
   max_shrinkable_gb: number;
   recommended_linux_gb: number;
   bitlocker: BitLockerInfo;
+  shrink_blocker?: ShrinkBlockerInfo | null;
   gates_passed: boolean;
   gates: SafetyGate[];
   current_segments: PartitionSegment[];
