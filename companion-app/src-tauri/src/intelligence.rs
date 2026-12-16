@@ -1,7 +1,7 @@
 use crate::bootnext::{inspect_firmware_readiness, FirmwareReadiness};
 use crate::efi::{is_dry_run, load_config, save_config};
-use crate::efi_setup::{inspect_efi_setup, EfiSetupStatus};
-use crate::guards::{inspect_all_guards, GuardItem, GuardStatus};
+use crate::efi_setup::{inspect_efi_setup_with_inputs, EfiSetupStatus};
+use crate::guards::{inspect_all_guards_with_config, GuardItem, GuardStatus};
 use crate::peripherals::{inspect_all_peripherals, PeripheralsReport};
 use crate::switch::{current_os_id, default_target_os_id};
 use os_bridge_shared::BridgeConfig;
@@ -46,14 +46,12 @@ pub fn build_switcher_overview() -> Result<SwitcherOverview, String> {
         .map(|e| e.name.clone())
         .unwrap_or_else(|| current_os.clone());
 
-    let (guards_res, efi_res, firmware, peripherals) = std::thread::scope(|s| {
-        let g = s.spawn(inspect_all_guards);
-        let e = s.spawn(inspect_efi_setup);
+    let (guards_report, firmware, peripherals) = std::thread::scope(|s| {
+        let g = s.spawn(|| inspect_all_guards_with_config(&config));
         let f = s.spawn(inspect_firmware_readiness);
         let p = s.spawn(inspect_all_peripherals);
         (
-            g.join().unwrap_or_else(|_| Err("Guard inspection panicked".into())),
-            e.join().unwrap_or_else(|_| Err("EFI setup check panicked".into())),
+            g.join().unwrap_or_else(|_| inspect_all_guards_with_config(&config)),
             f.join().unwrap_or_else(|_| FirmwareReadiness {
                 is_uefi_boot: true,
                 secure_boot_enabled: false,
@@ -66,8 +64,7 @@ pub fn build_switcher_overview() -> Result<SwitcherOverview, String> {
         )
     });
 
-    let guards_report = guards_res?;
-    let efi_status = efi_res?;
+    let efi_status = inspect_efi_setup_with_inputs(&config, &guards_report);
 
     let (can_hibernate_now, hibernate_reason) =
         evaluate_hibernate_capability(&current_os, &guards_report.guards, dry_run);

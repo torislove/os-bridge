@@ -1,9 +1,8 @@
 use crate::efi::{is_dry_run, load_config, save_config, with_esp_root};
-use crate::guards::{inspect_all_guards, GuardStatus};
+use crate::guards::{inspect_all_guards, GuardStatus, GuardsReport};
 use crate::rufus_bridge::locate_uefi_bridge_binary;
 use serde::Serialize;
 use std::fs;
-use std::path::Path;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EfiSetupStatus {
@@ -28,6 +27,20 @@ fn check_secure_boot_enabled() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
+        if let Ok(out) = crate::cmd_exec::run_hidden_with_timeout(
+            "reg",
+            &[
+                "query",
+                r"HKLM\SYSTEM\CurrentControlSet\Control\SecureBoot\State",
+                "/v",
+                "UEFISecureBootEnabled",
+            ],
+            1500,
+        ) {
+            if out.success {
+                return out.stdout.contains("0x1");
+            }
+        }
         if let Ok(out) = crate::cmd_exec::run_hidden_powershell("Confirm-SecureBootUEFI", 2000) {
             return out.success && out.stdout.trim().eq_ignore_ascii_case("True");
         }
@@ -175,20 +188,16 @@ fn restore_windows_primary_first_in_fwbootmgr() -> Result<(), String> {
     Ok(())
 }
 
-fn inspect_efi_at_root(esp_root: &Path, dry_run: bool, cfg: &os_bridge_shared::BridgeConfig) -> Result<EfiSetupStatus, String> {
-    let bridge_efi = esp_root.join("EFI").join("OSBridge").join("uefi-bridge.efi");
-    let backup_dir = esp_root.join("EFI").join("OSBridge").join("backup");
-    let backup_file = backup_dir.join("BOOTX64.EFI.bak");
-
-    let esp_detected = esp_root.join("EFI").exists() || esp_root.exists() || dry_run;
-    let bridge_size = fs::metadata(&bridge_efi).map(|m| m.len()).unwrap_or(0);
-    let bridge_installed = if dry_run {
-        bridge_efi.exists()
-    } else {
-        // Real compiled uefi-bridge.efi is > 20 KB (prevents old 28-byte dummy marker from counting as installed)
-        bridge_size > 20_000
-    };
-    let backup_exists = backup_file.exists();
+fn inspect_efi_status_from_facts(
+    cfg: &os_bridge_shared::BridgeConfig,
+    guards_report: &GuardsReport,
+    dry_run: bool,
+    esp_detected: bool,
+    esp_location: String,
+    bridge_installed: bool,
+    backup_exists: bool,
+    backup_path: String,
+) -> EfiSetupStatus {
     let secure_boot_enabled = check_secure_boot_enabled();
 
     #[cfg(target_os = "windows")]
@@ -202,7 +211,6 @@ fn inspect_efi_at_root(esp_root: &Path, dry_run: bool, cfg: &os_bridge_shared::B
     #[cfg(not(target_os = "windows"))]
     let nvram_entry_active = !cfg.deactivated && bridge_installed;
 
-    let guards_report = inspect_all_guards()?;
     let mut score: i32 = 100;
     let mut issues_count: usize = 0;
 
@@ -250,35 +258,77 @@ fn inspect_efi_at_root(esp_root: &Path, dry_run: bool, cfg: &os_bridge_shared::B
     } else if bridge_installed && nvram_entry_active {
         "OS-Bridge UEFI menu (uefi-bridge.efi) is active FIRST in firmware boot order! Every restart shows OS-Bridge calmly (Always Ask).".into()
     } else if bridge_installed {
-        "uefi-bridge.efi is staged on EFI partition, but Windows Boot Manager is still #1 in firmware. Click 'Install to Startup Menu' as Admin to make OS-Bridge first.".into()
+        "uefi-bridge.efi is staged on EFI partition, but Windows Boot Manager is still #1 in firmware. Click 'Activate OS-Bridge Boot Menu (#1)' as Admin to make OS-Bridge first.".into()
     } else if dry_run {
-        "Preview sandbox ready. Click Install to Startup Menu to deploy uefi-bridge.efi safely.".into()
+        "Preview sandbox ready. Click Activate OS-Bridge Boot Menu to deploy uefi-bridge.efi safely.".into()
     } else {
-        "Real uefi-bridge.efi is not deployed onto your EFI partition yet — click 'Install to Startup Menu' below.".into()
+        "Real uefi-bridge.efi is not deployed onto your EFI partition yet — click 'Activate OS-Bridge Boot Menu (#1)' below.".into()
     };
 
-    Ok(EfiSetupStatus {
+    EfiSetupStatus {
         dry_run,
         deactivated: cfg.deactivated,
         esp_detected,
-        esp_location: esp_root.display().to_string(),
+        esp_location,
         bridge_installed,
         nvram_entry_active,
         secure_boot_enabled,
         backup_exists,
-        backup_path: backup_file.display().to_string(),
+        backup_path,
         readiness_score: final_score,
         readiness_label,
         issues_count,
         summary,
-    })
+    }
+}
+
+/// Fast path when caller already holds `BridgeConfig` and `GuardsReport`.
+pub fn inspect_efi_setup_with_inputs(
+    cfg: &os_bridge_shared::BridgeConfig,
+    guards_report: &GuardsReport,
+) -> EfiSetupStatus {
+    let dry_run = is_dry_run();
+    let (esp_detected, esp_location, bridge_installed, backup_exists, backup_path) =
+        with_esp_root(|esp_root| {
+            let bridge_efi = esp_root.join("EFI").join("OSBridge").join("uefi-bridge.efi");
+            let backup_file = esp_root
+                .join("EFI")
+                .join("OSBridge")
+                .join("backup")
+                .join("BOOTX64.EFI.bak");
+            let esp_detected = esp_root.join("EFI").exists() || esp_root.exists() || dry_run;
+            let bridge_size = fs::metadata(&bridge_efi).map(|m| m.len()).unwrap_or(0);
+            let bridge_installed = if dry_run {
+                bridge_efi.exists()
+            } else {
+                bridge_size > 20_000
+            };
+            (
+                esp_detected,
+                esp_root.display().to_string(),
+                bridge_installed,
+                backup_file.exists(),
+                backup_file.display().to_string(),
+            )
+        });
+
+    inspect_efi_status_from_facts(
+        cfg,
+        guards_report,
+        dry_run,
+        esp_detected,
+        esp_location,
+        bridge_installed,
+        backup_exists,
+        backup_path,
+    )
 }
 
 /// Inspects EFI installation, NVRAM boot order, Secure Boot status, deactivation state, and readiness score.
 pub fn inspect_efi_setup() -> Result<EfiSetupStatus, String> {
-    let dry_run = is_dry_run();
     let (cfg, _) = load_config()?;
-    with_esp_root(|esp_root| inspect_efi_at_root(esp_root, dry_run, &cfg))
+    let guards_report = inspect_all_guards()?;
+    Ok(inspect_efi_setup_with_inputs(&cfg, &guards_report))
 }
 
 /// Deploys real compiled `uefi-bridge.efi` to `<ESP>\EFI\OSBridge\uefi-bridge.efi`, backs up

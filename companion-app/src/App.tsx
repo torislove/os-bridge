@@ -128,6 +128,8 @@ function MacOsStyleSwitcher() {
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const refreshAll = useCallback(async () => {
+    void checkAdminStatus().then(setAdminStatus).catch(() => {});
+    void inspectUsbDrives().then(setUsbReport).catch(() => {});
     try {
       const ov = await getSwitcherOverview();
       setOverview(ov);
@@ -141,9 +143,7 @@ function MacOsStyleSwitcher() {
       });
 
       void Promise.allSettled([
-        checkAdminStatus().then(setAdminStatus),
         inspectDiskLayout().then(setDiskLayout),
-        inspectUsbDrives().then(setUsbReport),
         getConnectivityState().then(setConnectivity),
         getBluetoothReport().then(setBtReport),
         getWifiReport().then(setWifiReport),
@@ -542,8 +542,20 @@ function MacOsStyleSwitcher() {
         }`}
       >
         {!overview ? (
-          <div className="my-auto text-center text-sm text-slate-300">
-            Checking your PC, SSDs &amp; pendrives...
+          <div className="my-auto space-y-3 text-center text-sm text-slate-300">
+            <div>Checking your PC, SSDs &amp; pendrives...</div>
+            {feedback && (
+              <div className="mx-auto max-w-md rounded-2xl border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
+                {feedback}
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => void refreshAll()}
+              className="rounded-full bg-white/10 px-4 py-1.5 text-xs font-medium text-white hover:bg-white/20"
+            >
+              Retry Check
+            </button>
           </div>
         ) : (
           <div className="my-auto space-y-4">

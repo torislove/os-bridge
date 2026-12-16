@@ -37,9 +37,9 @@ pub struct GuardActionResult {
     pub message: String,
 }
 
-/// Evaluates all dual-boot & multi-OS health guards without mutating host state.
-pub fn inspect_all_guards() -> Result<GuardsReport, String> {
-    let (cfg, _) = load_config()?;
+/// Evaluates all dual-boot & multi-OS health guards without re-mounting the EFI partition
+/// when callers already hold a freshly loaded `BridgeConfig`.
+pub fn inspect_all_guards_with_config(cfg: &os_bridge_shared::BridgeConfig) -> GuardsReport {
     let dry_run = is_dry_run();
     let host_os = if cfg!(target_os = "windows") {
         "windows"
@@ -52,16 +52,22 @@ pub fn inspect_all_guards() -> Result<GuardsReport, String> {
         check_utc_clock(dry_run),
         check_fast_startup_disabled(dry_run),
         check_boot_order(dry_run),
-        check_ntfs_lockout(&cfg, dry_run),
+        check_ntfs_lockout(cfg, dry_run),
         check_linux_swap_preflight(dry_run),
-        check_multi_linux_shared_swap(&cfg),
+        check_multi_linux_shared_swap(cfg),
     ];
 
-    Ok(GuardsReport {
+    GuardsReport {
         dry_run,
         host_os,
         guards,
-    })
+    }
+}
+
+/// Evaluates all dual-boot & multi-OS health guards without mutating host state.
+pub fn inspect_all_guards() -> Result<GuardsReport, String> {
+    let (cfg, _) = load_config()?;
+    Ok(inspect_all_guards_with_config(&cfg))
 }
 
 /// Applies all currently fixable guards in one click.
