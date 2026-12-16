@@ -260,7 +260,6 @@ $sizeMb = if ($disk.Size -gt ([int64]31 * 1GB)) {{ 30720 }} else {{ 0 }}
         .and_then(|s| s.trim().parse().ok())
         .filter(|&n| n > 0)
         .ok_or_else(|| format!("Safety refusal: invalid USB disk number parsed from '{line}'."))?;
-    let size_mb: u64 = cols.get(1).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
 
     // Enforce valid 11-char FAT32 label
     let safe_label: String = volume_label
@@ -275,90 +274,116 @@ $sizeMb = if ($disk.Size -gt ([int64]31 * 1GB)) {{ 30720 }} else {{ 0 }}
         safe_label
     };
 
-    // Step 2: Release existing drive letters cleanly on THIS verified USB disk only, then run diskpart
-    // (Note: `offline disk` is intentionally omitted because Windows VDS rejects `offline` on Removable flash drives.)
-    let umount_ps = format!(
+    // Step 2: Unmount existing drive letters on THIS verified USB disk only, then format UNMOUNTED
+    // via PowerShell ByPartition so Explorer NEVER sees a RAW drive letter or pops "Windows can't format E".
+    let format_ps = format!(
         r#"
-$disk = Get-Disk -Number {disk_num} -ErrorAction Stop
-if ($disk.BusType -ne 'USB' -or $disk.Number -le 0) {{ throw "Safety Refusal: Not USB!" }}
+$ErrorActionPreference = 'Stop'
+$disk = Get-Disk -Number {disk_num}
+if ($disk.BusType -ne 'USB' -or $disk.Number -le 0 -or $disk.IsBoot -or $disk.IsSystem) {{
+  throw "Safety Refusal: Disk $($disk.Number) is NOT a safe USB pendrive!"
+}}
 Get-Partition -DiskNumber {disk_num} -ErrorAction SilentlyContinue | Where-Object {{ $_.DriveLetter }} | ForEach-Object {{
   mountvol "$($_.DriveLetter):" /D 2>$null
 }}
-"#
-    );
-    let _ = crate::cmd_exec::run_hidden_powershell(&umount_ps, 15000);
-
-    let create_part_cmd = if size_mb > 0 {
-        format!("create partition primary size={size_mb}")
-    } else {
-        "create partition primary".to_string()
-    };
-    let dp_script = format!(
-        "select disk {disk_num}\r\nattributes disk clear readonly\r\nclean\r\nconvert gpt\r\n{create_part_cmd}\r\nformat fs=fat32 quick label={safe_label}\r\nassign\r\nexit\r\n"
-    );
-    let dp_path = std::env::temp_dir().join(format!("osbridge_dp_{}.txt", std::process::id()));
-    fs::write(&dp_path, dp_script)
-        .map_err(|e| format!("Failed to prepare USB format script: {e}"))?;
-
-    let dp_path_str = dp_path.display().to_string();
-    let dp_out = crate::cmd_exec::run_hidden_with_timeout("diskpart", &["/s", &dp_path_str], 60000);
-    let _ = fs::remove_file(&dp_path);
-
-    let dp_res = dp_out?;
-    let dp_lc = dp_res.stdout.to_ascii_lowercase();
-    let dp_failed = !dp_res.success
-        || dp_lc.contains("virtual disk service error")
-        || dp_lc.contains("diskpart has encountered an error")
-        || dp_lc.contains("is not valid");
-    if dp_failed {
-        // Retry once via PowerShell Clear-Disk + Format-Volume in case diskpart exited cleanly mid-assign
-        let fallback_ps = format!(
-            r#"
-$disk = Get-Disk -Number {disk_num} -ErrorAction Stop
-if ($disk.BusType -ne 'USB' -or $disk.Number -le 0) {{ throw "Safety Refusal: Not USB!" }}
-Set-Disk -Number $disk.Number -IsReadOnly $false -ErrorAction SilentlyContinue
-Clear-Disk -Number $disk.Number -RemoveData -RemoveOEM -Confirm:$false -ErrorAction Stop
-Start-Sleep -Milliseconds 700
-Initialize-Disk -Number $disk.Number -PartitionStyle GPT -ErrorAction Stop
-$maxFatBytes = [int64]31 * 1GB
-if ($disk.Size -gt $maxFatBytes) {{
-  $p = New-Partition -DiskNumber $disk.Number -Size $maxFatBytes -AssignDriveLetter
-}} else {{
-  $p = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
+Set-Disk -Number {disk_num} -IsReadOnly $false -ErrorAction SilentlyContinue
+if ($disk.IsReadOnly) {{
+  throw "This USB pendrive is hardware write-protected / read-only."
 }}
-Format-Volume -Partition $p -FileSystem FAT32 -NewFileSystemLabel '{safe_label}' -Confirm:$false | Out-Null
-"$($p.DriveLetter):"
+
+function Invoke-CleanUsbFormat([string]$style) {{
+  $dpTxt = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "osb_clean_$PID.txt")
+  @(
+    "select disk {disk_num}",
+    "attributes disk clear readonly",
+    "clean",
+    "exit"
+  ) | Set-Content -Path $dpTxt -Encoding ASCII
+  $null = & diskpart /s $dpTxt 2>&1
+  Remove-Item $dpTxt -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 1100
+  Update-Disk -Number {disk_num} -ErrorAction SilentlyContinue
+  $dNow = Get-Disk -Number {disk_num}
+  if ($dNow.PartitionStyle -eq 'RAW') {{
+    Initialize-Disk -Number {disk_num} -PartitionStyle $style -ErrorAction Stop
+    Start-Sleep -Milliseconds 500
+    $dNow = Get-Disk -Number {disk_num}
+  }} elseif ("$($dNow.PartitionStyle)" -ne $style) {{
+    Clear-Disk -Number {disk_num} -RemoveData -RemoveOEM -Confirm:$false -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 900
+    $dNow = Get-Disk -Number {disk_num}
+    if ($dNow.PartitionStyle -eq 'RAW') {{
+      Initialize-Disk -Number {disk_num} -PartitionStyle $style -ErrorAction Stop
+      Start-Sleep -Milliseconds 500
+    }}
+  }}
+  # Ensure zero leftover partitions on THIS USB disk before New-Partition
+  Get-Partition -DiskNumber {disk_num} -ErrorAction SilentlyContinue | Where-Object {{ $_.Type -ne 'Reserved' }} | Remove-Partition -Confirm:$false -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 400
+  $maxFatBytes = [int64]31 * 1GB
+  $dNow = Get-Disk -Number {disk_num}
+  if ($style -eq 'MBR') {{
+    if ($dNow.Size -gt $maxFatBytes) {{
+      $part = New-Partition -DiskNumber {disk_num} -Size $maxFatBytes -MbrType FAT32 -ErrorAction Stop
+    }} else {{
+      $part = New-Partition -DiskNumber {disk_num} -UseMaximumSize -MbrType FAT32 -ErrorAction Stop
+    }}
+  }} else {{
+    if ($dNow.Size -gt $maxFatBytes) {{
+      $part = New-Partition -DiskNumber {disk_num} -Size $maxFatBytes -ErrorAction Stop
+    }} else {{
+      $part = New-Partition -DiskNumber {disk_num} -UseMaximumSize -ErrorAction Stop
+    }}
+  }}
+  Start-Sleep -Milliseconds 400
+  # Format while NO drive letter is assigned so Explorer never pops "You need to format E:"!
+  Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel '{safe_label}' -Confirm:$false -ErrorAction Stop | Out-Null
+  Start-Sleep -Milliseconds 400
+  $part | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction Stop
+  Start-Sleep -Milliseconds 700
+  $finalPart = Get-Partition -DiskNumber {disk_num} -PartitionNumber $part.PartitionNumber -ErrorAction Stop
+  if (-not $finalPart.DriveLetter) {{ throw "Partition formatted but Windows did not assign a drive letter." }}
+  return "$($finalPart.DriveLetter):"
+}}
+
+try {{
+  Invoke-CleanUsbFormat 'GPT'
+}} catch {{
+  $err1 = $_.Exception.Message
+  try {{
+    Invoke-CleanUsbFormat 'MBR'
+  }} catch {{
+    $err2 = $_.Exception.Message
+    throw "GPT failed ($err1); MBR failed ($err2)"
+  }}
+}}
 "#
+    );
+
+    let fmt_out = crate::cmd_exec::run_hidden_powershell(&format_ps, 90000)?;
+    if !fmt_out.success {
+        // Check if Windows System Log recorded VDS 1B1 hardware I/O error on this USB flash drive
+        let hw_check = crate::cmd_exec::run_hidden_powershell(
+            "Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-2)} -MaxEvents 8 -ErrorAction SilentlyContinue | Where-Object { $_.Message -match '1B1|hardware error|write protected' } | Select-Object -First 1 -ExpandProperty Message",
+            4000,
         );
-        let fb = crate::cmd_exec::run_hidden_powershell(&fallback_ps, 45000)?;
-        if !fb.success {
-            return Err(format!(
-                "USB format failed cleanly without altering your PC SSD ({} {}). Close any File Explorer windows open on that USB drive and retry.",
-                dp_res.stdout.trim(),
-                fb.stderr.trim()
-            ));
+        if let Ok(hw) = hw_check {
+            if !hw.stdout.trim().is_empty() {
+                return Err(format!(
+                    "Windows reported a USB hardware I/O error (`{}`) while writing to Disk {}. Try plugging this pendrive into another USB port directly on your PC (avoid hubs), or try a different pendrive.",
+                    hw.stdout.trim(),
+                    disk_num
+                ));
+            }
         }
-        if let Some(letter) = fb.stdout.lines().last().map(str::trim).filter(|s| s.ends_with(':')) {
-            return Ok(letter.to_string());
-        }
+        return Err(format!(
+            "USB format failed cleanly without altering your PC SSD ({} {}).",
+            fmt_out.stderr.trim(),
+            fmt_out.stdout.trim()
+        ));
     }
 
-    // Step 3: Read or assign drive letter for newly formatted GPT FAT32 partition
-    let letter_ps = format!(
-        r#"
-Start-Sleep -Milliseconds 900
-Update-Disk -Number {disk_num} -ErrorAction SilentlyContinue
-$part = Get-Partition -DiskNumber {disk_num} -ErrorAction SilentlyContinue | Where-Object {{ $_.Type -ne 'Reserved' }} | Select-Object -First 1
-if ($part -and -not $part.DriveLetter) {{
-  $part | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction SilentlyContinue
-  Start-Sleep -Milliseconds 500
-  $part = Get-Partition -DiskNumber {disk_num} -PartitionNumber $part.PartitionNumber
-}}
-if ($part.DriveLetter) {{ "$($part.DriveLetter):" }}
-"#
-    );
-    let letter_out = crate::cmd_exec::run_hidden_powershell(&letter_ps, 20000)?;
-    let new_letter = letter_out
+    let new_letter = fmt_out
         .stdout
         .lines()
         .last()
