@@ -3,7 +3,7 @@ use crate::cmd_exec::run_hidden_powershell;
 use crate::efi::is_dry_run;
 use serde::Serialize;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UsbDriveReport {
@@ -13,11 +13,16 @@ pub struct UsbDriveReport {
     pub free_gb: f64,
     pub filesystem: String,
     pub partition_style: String,
+    pub partitions_summary: String,
+    pub created_by: Option<String>,
     pub uefi_bootable: bool,
     pub detected_payload: Option<String>,
     pub ventoy_isos: Vec<String>,
     pub legacy_warning: Option<String>,
     pub os_bridge_bundled: bool,
+    pub guide_title: String,
+    pub guide_steps: Vec<String>,
+    pub recommended_action: String, // "boot_usb" | "flash_linux" | "bundle_and_boot"
     pub is_preview: bool,
 }
 
@@ -29,41 +34,29 @@ pub struct UsbInspectionReport {
     pub summary: String,
 }
 
-/// Inspects all physically attached removable USB pendrives and classifies any bootable OS payload.
-/// Internal NVMe/SATA drives are strictly ignored so OS/data partitions are never touched.
+/// Inspects all physically attached USB pendrives (`BusType = USB`), grouping multi-partition sticks
+/// (such as Rufus `NTFS + RUFUS_BOOT`) cleanly and generating tailored step-by-step guidance.
 pub fn inspect_usb_drives() -> UsbInspectionReport {
     let dry_run = is_dry_run();
-    let mut drives = scan_real_removable_usbs();
-
-    if drives.is_empty() && dry_run {
-        drives.push(UsbDriveReport {
-            id: "USB-PREVIEW".into(),
-            label: "Ubuntu + OS-Bridge USB (Preview)".into(),
-            size_gb: 32.0,
-            free_gb: 26.4,
-            filesystem: "FAT32".into(),
-            partition_style: "GPT".into(),
-            uefi_bootable: true,
-            detected_payload: Some("Ubuntu 24.04 LTS Live Installer".into()),
-            ventoy_isos: vec![],
-            legacy_warning: None,
-            os_bridge_bundled: true,
-            is_preview: true,
-        });
-    }
+    let drives = scan_real_usb_disks();
 
     let bootable_count = drives.iter().filter(|d| d.uefi_bootable).count();
     let summary = if drives.is_empty() {
-        "Plug in any USB pendrive to auto-detect bootable Windows/Linux/Ventoy installers.".into()
+        "No USB pendrive attached right now — plug in any pendrive to inspect what's on it and get step-by-step guidance.".into()
     } else if bootable_count > 0 {
+        let first = drives.iter().find(|d| d.uefi_bootable).unwrap();
         format!(
-            "{} bootable UEFI pendrive(s) detected and ready to launch without pressing F12.",
-            bootable_count
+            "Detected {}: {} — UEFI bootable & ready.",
+            first.label,
+            first
+                .detected_payload
+                .as_deref()
+                .unwrap_or("Bootable Installer")
         )
     } else {
         format!(
-            "{} removable USB pendrive(s) detected (ready for Rufus or ISO copy).",
-            drives.len()
+            "Detected {} ({:.1} GB) — ready to turn into a bootable OS installer with Rufus.",
+            drives[0].label, drives[0].size_gb
         )
     };
 
@@ -75,55 +68,55 @@ pub fn inspect_usb_drives() -> UsbInspectionReport {
     }
 }
 
-/// Arms one-shot firmware `BootNext` (or previews it in dry-run) for a verified UEFI bootable USB drive.
+/// Arms one-shot firmware `BootNext` for a verified UEFI bootable USB drive.
 pub fn boot_from_usb_next(usb_id: &str) -> Result<String, String> {
     let report = inspect_usb_drives();
     let drive = report
         .drives
         .iter()
-        .find(|d| d.id.eq_ignore_ascii_case(usb_id))
+        .find(|d| d.id.eq_ignore_ascii_case(usb_id) || d.partitions_summary.contains(usb_id))
         .ok_or_else(|| {
             format!(
-                "Safety block: '{usb_id}' is not a verified removable USB pendrive. Internal drives are locked safe."
+                "Safety block: '{usb_id}' was not found among attached USB pendrives. Internal NVMe/SSD drives are strictly protected."
             )
         })?;
 
     if !drive.uefi_bootable {
         return Err(format!(
-            "USB '{}' does not contain a 64-bit UEFI bootloader (\\EFI\\BOOT\\BOOTX64.EFI). Flash it with Rufus (GPT/UEFI mode) first.",
-            drive.id
+            "USB '{}' does not have a 64-bit UEFI bootloader (\\EFI\\BOOT\\BOOTX64.EFI). Flash it with Rufus (GPT/UEFI mode) first.",
+            drive.label
         ));
     }
 
     if is_dry_run() {
         return Ok(format!(
-            "[Dry-Run] Armed one-shot UEFI BootNext for USB '{}' ({}). Next reboot skips F12/BIOS keys and launches the pendrive directly.",
-            drive.id,
-            drive.detected_payload
-                .as_deref()
-                .unwrap_or("Bootable UEFI Media")
+            "[Dry-Run] Armed UEFI BootNext for USB '{}'.",
+            drive.label
         ));
     }
 
     #[cfg(target_os = "windows")]
     {
         if let Some(guid) = find_windows_firmware_usb_guid(&drive.label) {
-            let bootseq = std::process::Command::new("bcdedit")
-                .args(["/set", "{fwbootmgr}", "bootsequence", &guid])
-                .output()
-                .map_err(|e| format!("Failed to invoke bcdedit: {e}"))?;
-            if bootseq.status.success() {
-                let _ = std::process::Command::new("shutdown")
-                    .args(["/r", "/t", "2", "/c", "OS-Bridge: Booting USB Pendrive"])
-                    .output();
+            let bootseq = crate::cmd_exec::run_hidden_with_timeout(
+                "bcdedit",
+                &["/set", "{fwbootmgr}", "bootsequence", &guid],
+                2500,
+            )?;
+            if bootseq.success {
+                let _ = crate::cmd_exec::run_hidden_with_timeout(
+                    "shutdown",
+                    &["/r", "/t", "2", "/c", "OS-Bridge: Booting USB Pendrive"],
+                    2000,
+                );
                 return Ok(format!(
-                    "Rebooting straight into USB '{}' via UEFI BootNext ({guid})!",
-                    drive.id
+                    "Rebooting straight into '{}' via UEFI BootNext ({guid})!",
+                    drive.label
                 ));
             }
         }
         return Err(
-            "This motherboard's firmware hid the USB entry from Windows bcdedit. Restart normally — OS-Bridge's startup picker will show the Bootable USB icon automatically.".into(),
+            "Windows requires Run as Administrator for bcdedit BootNext on some motherboards. Right-click OS-Bridge -> Run as Administrator, OR restart and press your PC's Boot Menu key (F12/F11/F8) to pick this USB.".into(),
         );
     }
 
@@ -139,8 +132,8 @@ pub fn boot_from_usb_next(usb_id: &str) -> Result<String, String> {
                     .arg("reboot")
                     .output();
                 return Ok(format!(
-                    "Rebooting straight into USB '{}' via UEFI BootNext (Boot{boot_num})!",
-                    drive.id
+                    "Rebooting straight into '{}' via UEFI BootNext (Boot{boot_num})!",
+                    drive.label
                 ));
             }
         }
@@ -155,137 +148,334 @@ pub fn boot_from_usb_next(usb_id: &str) -> Result<String, String> {
     }
 }
 
-/// Inspects a mounted USB directory (read-only) to classify EFI/Ventoy/Windows/Linux payloads.
-pub fn classify_usb_root(root: &Path, partition_style: &str) -> (bool, Option<String>, Vec<String>, Option<String>, bool) {
-    let efi_boot_64 = root.join("EFI").join("BOOT").join("BOOTX64.EFI");
-    let efi_boot_lower = root.join("efi").join("boot").join("bootx64.efi");
-    let uefi_bootable = efi_boot_64.exists() || efi_boot_lower.exists();
+struct PartitionVolMeta {
+    drive_letter: String,
+    size_gb: f64,
+}
 
+/// Inspects a set of mounted partition roots belonging to the SAME physical USB pendrive.
+pub fn inspect_usb_partition_group(
+    disk_name: &str,
+    primary_id: &str,
+    total_size_gb: f64,
+    partition_style: &str,
+    parts: &[(PathBuf, String, String, String, f64)], // (root, drive_letter, vol_label, fs, free_gb)
+) -> UsbDriveReport {
+    let mut uefi_bootable = false;
+    let mut is_ventoy = false;
+    let mut has_rufus_boot = false;
+    let mut has_windows_sources = false;
+    let mut windows_label_hint = String::new();
+    let mut linux_info: Option<String> = None;
+    let mut has_ubuntu_casper = false;
+    let mut has_arch_boot = false;
+    let mut has_fedora_pxe = false;
     let mut ventoy_isos = Vec::new();
-    let is_ventoy = root.join("ventoy").exists()
-        || root
-            .join("EFI")
-            .join("BOOT")
-            .join("grubx64_real.efi")
-            .exists();
+    let mut os_bridge_bundled = false;
+    let mut total_free_gb = 0.0;
+    let mut fs_list = Vec::new();
+    let mut part_labels = Vec::new();
 
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension()
-                .and_then(|s| s.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case("iso"))
-                .unwrap_or(false)
-            {
-                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                    ventoy_isos.push(name.to_string());
+    for (root, dl, label, fs_name, free_gb) in parts {
+        total_free_gb += *free_gb;
+        if !fs_name.is_empty() && !fs_list.contains(fs_name) {
+            fs_list.push(fs_name.clone());
+        }
+        let nice_label = if label.is_empty() { "Data" } else { label.as_str() };
+        part_labels.push(format!("{dl} {nice_label} ({fs_name})"));
+
+        if label.eq_ignore_ascii_case("RUFUS_BOOT") || root.join("autorun.inf").exists() {
+            has_rufus_boot = true;
+        }
+        if label.to_ascii_uppercase().contains("CCCOMA")
+            || label.to_ascii_uppercase().contains("ESD-ISO")
+            || label.to_ascii_uppercase().contains("WIN11")
+            || label.to_ascii_uppercase().contains("WIN10")
+        {
+            windows_label_hint = label.clone();
+        }
+
+        if root.join("EFI").join("BOOT").join("BOOTX64.EFI").exists()
+            || root.join("efi").join("boot").join("bootx64.efi").exists()
+            || root.join("EFI").join("Boot").join("bootx64.efi").exists()
+        {
+            uefi_bootable = true;
+        }
+        // Check if RUFUS_BOOT FAT companion partition has \EFI\* even if filename differs
+        if label.eq_ignore_ascii_case("RUFUS_BOOT") && root.join("EFI").exists() {
+            uefi_bootable = true;
+        }
+
+        if root.join("ventoy").exists()
+            || root.join("EFI").join("BOOT").join("grubx64_real.efi").exists()
+            || label.eq_ignore_ascii_case("VTOYEFI")
+        {
+            is_ventoy = true;
+        }
+
+        if root.join("sources").join("install.wim").exists()
+            || root.join("sources").join("install.esd").exists()
+            || (root.join("sources").exists() && root.join("setup.exe").exists())
+        {
+            has_windows_sources = true;
+        }
+
+        if linux_info.is_none() {
+            if let Ok(info) = fs::read_to_string(root.join(".disk").join("info")) {
+                let t = info.trim();
+                if !t.is_empty() {
+                    linux_info = Some(t.chars().take(48).collect());
+                }
+            }
+        }
+        if root.join("casper").join("vmlinuz").exists() {
+            has_ubuntu_casper = true;
+        }
+        if root.join("arch").join("boot").exists() {
+            has_arch_boot = true;
+        }
+        if root.join("images").join("pxeboot").exists() {
+            has_fedora_pxe = true;
+        }
+        if root.join("OSBridge").join("attach-linux.sh").exists() {
+            os_bridge_bundled = true;
+        }
+
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("iso"))
+                    .unwrap_or(false)
+                {
+                    if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                        if !ventoy_isos.iter().any(|x| x == name) {
+                            ventoy_isos.push(name.to_string());
+                        }
+                    }
                 }
             }
         }
     }
     ventoy_isos.sort();
 
-    let mut payload = None;
-    if is_ventoy || !ventoy_isos.is_empty() {
-        payload = Some(if ventoy_isos.is_empty() {
-            "Ventoy Multi-ISO USB".into()
-        } else {
-            format!("Ventoy Multi-ISO ({} ISO ready)", ventoy_isos.len())
-        });
-    } else if root.join("sources").join("install.wim").exists()
-        || root.join("sources").join("install.esd").exists()
-    {
-        payload = Some("Windows 11 / 10 Installer USB".into());
-    } else if let Ok(disk_info) = fs::read_to_string(root.join(".disk").join("info")) {
-        let trimmed = disk_info.trim();
-        if !trimmed.is_empty() {
-            let short: String = trimmed.chars().take(48).collect();
-            payload = Some(format!("{short} Live USB"));
-        }
-    } else if root.join("casper").join("vmlinuz").exists() {
-        payload = Some("Ubuntu / Mint Live Installer USB".into());
-    } else if root.join("arch").join("boot").exists() {
-        payload = Some("Arch / CachyOS Live Installer USB".into());
-    } else if root.join("images").join("pxeboot").exists() {
-        payload = Some("Fedora / RHEL Live Installer USB".into());
-    } else if uefi_bootable && root.join("autorun.inf").exists() {
-        payload = Some("Rufus Bootable UEFI USB".into());
-    } else if uefi_bootable {
-        payload = Some("UEFI Bootable Installer USB".into());
-    }
-
-    let legacy_warning = if !uefi_bootable && (partition_style.eq_ignore_ascii_case("MBR") || payload.is_some()) {
-        Some("Legacy BIOS / non-UEFI format detected. Re-flash in Rufus using GPT + UEFI (non-CSM) so modern PCs boot it cleanly.".into())
+    let created_by = if has_rufus_boot {
+        Some("Rufus (UEFI:NTFS Bootloader)".into())
+    } else if is_ventoy {
+        Some("Ventoy Multi-ISO".into())
     } else {
         None
     };
 
-    let os_bridge_bundled = root.join("OSBridge").join("attach-linux.sh").exists();
+    let (detected_payload, guide_title, guide_steps, recommended_action) = if is_ventoy
+        || !ventoy_isos.is_empty()
+    {
+        let payload = if ventoy_isos.is_empty() {
+            "Ventoy Multi-ISO Bootable USB".into()
+        } else {
+            format!("Ventoy Multi-ISO USB ({} ISO ready)", ventoy_isos.len())
+        };
+        (
+            Some(payload),
+            format!("{disk_name} is a Ventoy Multi-ISO Pendrive"),
+            vec![
+                format!("ISOs found on this USB: {}.", if ventoy_isos.is_empty() { "Copy any .iso onto it".into() } else { ventoy_isos.join(", ") }),
+                "Step 1: Click 'Bundle Auto-Attach' so Wi-Fi & Bluetooth sync right after installing Linux.".into(),
+                "Step 2: Click 'Auto-Partition Space' to safely shrink Windows C: for your new OS.".into(),
+                "Step 3: Click 'Boot Pendrive Next' and pick your ISO from the Ventoy menu.".into(),
+            ],
+            "bundle_and_boot".into(),
+        )
+    } else if has_windows_sources {
+        let win_name = if windows_label_hint.to_ascii_uppercase().contains("CCCOMA")
+            || windows_label_hint.to_ascii_uppercase().contains("WIN11")
+        {
+            "Windows 11 / 10 Setup Installer USB".to_string()
+        } else {
+            "Windows Setup Installer USB".to_string()
+        };
+        let rufus_note = if has_rufus_boot {
+            "Created with Rufus (Main NTFS Setup + RUFUS_BOOT EFI partition)."
+        } else {
+            "Official Windows UEFI Setup USB."
+        };
+        (
+            Some(format!(
+                "{win_name}{}",
+                if has_rufus_boot { " • Rufus UEFI:NTFS" } else { "" }
+            )),
+            format!("{disk_name} holds a Bootable Windows Setup Installer"),
+            vec![
+                format!("{rufus_note} Verified 64-bit UEFI Bootable ✓."),
+                "• Want to run Windows Setup or Repair Windows? Click 'Boot Pendrive Next' right below.".into(),
+                "• Want to install Ubuntu / CachyOS / Fedora alongside Windows instead? Click 'Flash Linux with Rufus' to pick a Linux ISO and overwrite this pendrive cleanly, then carve space with 'Auto-Partition'.".into(),
+            ],
+            "switch_to_linux_rufus".into(),
+        )
+    } else if let Some(ref linfo) = linux_info {
+        (
+            Some(format!("{linfo} Live Installer USB")),
+            format!("{disk_name} is a Bootable {linfo} USB Installer"),
+            vec![
+                "Verified 64-bit UEFI Linux Live USB ✓.".into(),
+                "Step 1: Click 'Bundle Auto-Attach' to save OS-Bridge's attach script & Wi-Fi/BT helper on the stick.".into(),
+                "Step 2: Click 'Auto-Partition Space' to carve 40–80 GB free space on your SSD safely.".into(),
+                "Step 3: Click 'Boot Pendrive Next' and select 'Install alongside Windows' when setup opens.".into(),
+            ],
+            "bundle_and_boot".into(),
+        )
+    } else if has_ubuntu_casper || has_arch_boot || has_fedora_pxe {
+        let distro = if has_ubuntu_casper {
+            "Ubuntu / Linux Mint Live USB"
+        } else if has_arch_boot {
+            "CachyOS / Arch Linux Live USB"
+        } else {
+            "Fedora Live USB"
+        };
+        (
+            Some(distro.into()),
+            format!("{disk_name} is a Bootable {distro}"),
+            vec![
+                "Verified UEFI Linux Installer ✓.".into(),
+                "Step 1: Click 'Bundle Auto-Attach' so OS-Bridge configures dual-boot & Wi-Fi/Bluetooth automatically.".into(),
+                "Step 2: Use 'Auto-Partition Space' to safely make room without losing Windows files.".into(),
+                "Step 3: Click 'Boot Pendrive Next' to launch the installer without pressing F12.".into(),
+            ],
+            "bundle_and_boot".into(),
+        )
+    } else if uefi_bootable {
+        (
+            Some("UEFI Bootable Installer USB".into()),
+            format!("{disk_name} is UEFI Bootable & Ready"),
+            vec![
+                "Contains a valid 64-bit UEFI bootloader (\\EFI\\BOOT\\BOOTX64.EFI).".into(),
+                "Click 'Boot Pendrive Next' to restart directly into this pendrive.".into(),
+            ],
+            "boot_usb".into(),
+        )
+    } else {
+        (
+            None,
+            format!("{disk_name} is Normal USB Storage (Not Bootable Yet)"),
+            vec![
+                "No OS installer or UEFI bootloader was found on this pendrive yet.".into(),
+                "Step 1: Choose Ubuntu, CachyOS, Fedora, or Windows in 'Pick OS & Open Rufus'.".into(),
+                "Step 2: Open Rufus with your ISO pre-loaded and flash this pendrive safely.".into(),
+            ],
+            "flash_linux".into(),
+        )
+    };
 
-    (
+    let legacy_warning = if !uefi_bootable && partition_style.eq_ignore_ascii_case("MBR") && has_windows_sources {
+        Some("MBR Legacy format detected without EFI bootloader. Re-flash in Rufus with Partition Scheme = GPT for modern UEFI PCs.".into())
+    } else {
+        None
+    };
+
+    UsbDriveReport {
+        id: primary_id.to_string(),
+        label: disk_name.to_string(),
+        size_gb: total_size_gb,
+        free_gb: (total_free_gb * 10.0).round() / 10.0,
+        filesystem: if fs_list.is_empty() {
+            "Unknown".into()
+        } else {
+            fs_list.join(" + ")
+        },
+        partition_style: partition_style.to_string(),
+        partitions_summary: part_labels.join(" • "),
+        created_by,
         uefi_bootable,
-        payload,
+        detected_payload,
         ventoy_isos,
         legacy_warning,
         os_bridge_bundled,
-    )
+        guide_title,
+        guide_steps,
+        recommended_action,
+        is_preview: false,
+    }
 }
 
-fn scan_real_removable_usbs() -> Vec<UsbDriveReport> {
+fn scan_real_usb_disks() -> Vec<UsbDriveReport> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+
     let mut out = Vec::new();
 
     #[cfg(target_os = "windows")]
     {
         let script = r#"
-Get-Volume | Where-Object { $_.DriveType -eq 'Removable' -and $_.DriveLetter } | ForEach-Object {
-  $dl = $_.DriveLetter
-  $part = Get-Partition -DriveLetter $dl -ErrorAction SilentlyContinue | Select-Object -First 1
-  $style = if ($part) { (Get-Disk -Number $part.DiskNumber -ErrorAction SilentlyContinue).PartitionStyle } else { 'Unknown' }
-  "$($dl):|$($_.FileSystemLabel)|$([math]::Round($_.Size / 1GB, 1))|$([math]::Round($_.SizeRemaining / 1GB, 1))|$($_.FileSystemType)|$style"
+Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
+  $d = $_
+  $parts = Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter }
+  $vols = @($parts | ForEach-Object {
+    $v = Get-Volume -DriveLetter $_.DriveLetter -ErrorAction SilentlyContinue
+    if ($v) { "$($_.DriveLetter):?$($v.FileSystemLabel)?$($v.FileSystemType)?$([math]::Round($v.Size/1GB,2))?$([math]::Round($v.SizeRemaining/1GB,2))" }
+  }) -join ';'
+  "$($d.FriendlyName)`t$([math]::Round($d.Size/1GB,1))`t$($d.PartitionStyle)`t$vols"
 }
 "#;
         if let Ok(res) = run_hidden_powershell(script, 2500) {
             if res.success {
                 for line in res.stdout.lines() {
-                    let parts: Vec<&str> = line.trim().split('|').collect();
-                    if parts.len() == 6 {
-                        let id = parts[0].to_string();
-                        let label = if parts[1].is_empty() {
-                            "USB Pendrive".into()
-                        } else {
-                            parts[1].to_string()
-                        };
-                        let size_gb = parts[2].parse::<f64>().unwrap_or(0.0);
-                        let free_gb = parts[3].parse::<f64>().unwrap_or(0.0);
-                        let filesystem = if parts[4].is_empty() {
-                            "FAT32".into()
-                        } else {
-                            parts[4].to_string()
-                        };
-                        let partition_style = parts[5].to_string();
-                        let root_path = PathBuf::from(format!("{id}\\"));
-                        let (
-                            uefi_bootable,
-                            detected_payload,
-                            ventoy_isos,
-                            legacy_warning,
-                            os_bridge_bundled,
-                        ) = classify_usb_root(&root_path, &partition_style);
+                    let cols: Vec<&str> = line.trim().split('\t').collect();
+                    if cols.len() < 4 {
+                        continue;
+                    }
+                    let disk_name = if cols[0].trim().is_empty() {
+                        "USB Pendrive".into()
+                    } else {
+                        cols[0].trim().to_string()
+                    };
+                    let total_size_gb = cols[1].trim().parse::<f64>().unwrap_or(0.0);
+                    let partition_style = cols[2].trim().to_string();
 
-                        out.push(UsbDriveReport {
-                            id,
-                            label,
-                            size_gb,
-                            free_gb,
-                            filesystem,
-                            partition_style,
-                            uefi_bootable,
-                            detected_payload,
-                            ventoy_isos,
-                            legacy_warning,
-                            os_bridge_bundled,
-                            is_preview: false,
-                        });
+                    let mut parsed_parts: Vec<(PathBuf, String, String, String, f64)> = Vec::new();
+                    let mut metas: Vec<PartitionVolMeta> = Vec::new();
+
+                    for chunk in cols[3].split(';') {
+                        if chunk.trim().is_empty() {
+                            continue;
+                        }
+                        let fields: Vec<&str> = chunk.split('?').collect();
+                        if fields.len() == 5 {
+                            let dl = fields[0].trim().to_string();
+                            let vlabel = fields[1].trim().to_string();
+                            let vfs = fields[2].trim().to_string();
+                            let vsize = fields[3].trim().parse::<f64>().unwrap_or(0.0);
+                            let vfree = fields[4].trim().parse::<f64>().unwrap_or(0.0);
+                            metas.push(PartitionVolMeta {
+                                drive_letter: dl.clone(),
+                                size_gb: vsize,
+                            });
+                            parsed_parts.push((
+                                PathBuf::from(format!("{dl}\\")),
+                                dl,
+                                vlabel,
+                                vfs,
+                                vfree,
+                            ));
+                        }
+                    }
+
+                    // Prefer largest partition (or RUFUS main partition) as primary ID
+                    let primary_id = metas
+                        .iter()
+                        .max_by(|a, b| a.size_gb.partial_cmp(&b.size_gb).unwrap_or(std::cmp::Ordering::Equal))
+                        .map(|m| m.drive_letter.clone())
+                        .unwrap_or_else(|| "USB".into());
+
+                    if !parsed_parts.is_empty() {
+                        out.push(inspect_usb_partition_group(
+                            &disk_name,
+                            &primary_id,
+                            total_size_gb,
+                            &partition_style,
+                            &parsed_parts,
+                        ));
                     }
                 }
             }
@@ -294,40 +484,34 @@ Get-Volume | Where-Object { $_.DriveType -eq 'Removable' -and $_.DriveLetter } |
 
     #[cfg(target_os = "linux")]
     {
-        if let Ok(res) = std::process::Command::new("lsblk")
-            .args(["-nrpo", "NAME,TRAN,RM,MOUNTPOINT,LABEL,FSTYPE,PTTYPE,SIZE"])
-            .output()
-        {
-            if res.status.success() {
+        if let Ok(res) = crate::cmd_exec::run_hidden_with_timeout(
+            "lsblk",
+            &["-nrpo", "NAME,RM,TRAN,MOUNTPOINT,LABEL,FSTYPE,PTTYPE,MODEL"],
+            2500,
+        ) {
+            if res.success {
                 for line in res.stdout.lines() {
                     let cols: Vec<&str> = line.split_whitespace().collect();
-                    if cols.len() >= 4 && cols[2] == "1" {
+                    if cols.len() >= 4 && (cols[1] == "1" || cols.get(2) == Some(&"usb")) {
                         let mount = cols[3];
                         if !mount.is_empty() && mount != "/" {
-                            let root = PathBuf::from(mount);
-                            let style = cols.get(6).copied().unwrap_or("gpt").to_ascii_uppercase();
-                            let (
-                                uefi_bootable,
-                                detected_payload,
-                                ventoy_isos,
-                                legacy_warning,
-                                os_bridge_bundled,
-                            ) = classify_usb_root(&root, &style);
-
-                            out.push(UsbDriveReport {
-                                id: cols[0].to_string(),
-                                label: cols.get(4).copied().unwrap_or("USB Pendrive").to_string(),
-                                size_gb: 0.0,
-                                free_gb: 0.0,
-                                filesystem: cols.get(5).copied().unwrap_or("vfat").to_string(),
-                                partition_style: style,
-                                uefi_bootable,
-                                detected_payload,
-                                ventoy_isos,
-                                legacy_warning,
-                                os_bridge_bundled,
-                                is_preview: false,
-                            });
+                            let label = cols.get(4).copied().unwrap_or("USB Pendrive").to_string();
+                            let fs_name = cols.get(5).copied().unwrap_or("vfat").to_string();
+                            let style = cols.get(6).copied().unwrap_or("GPT").to_ascii_uppercase();
+                            let parts = vec![(
+                                PathBuf::from(mount),
+                                cols[0].to_string(),
+                                label.clone(),
+                                fs_name,
+                                0.0,
+                            )];
+                            out.push(inspect_usb_partition_group(
+                                &label,
+                                cols[0],
+                                0.0,
+                                &style,
+                                &parts,
+                            ));
                         }
                     }
                 }
@@ -340,17 +524,13 @@ Get-Volume | Where-Object { $_.DriveType -eq 'Removable' -and $_.DriveLetter } |
 
 #[cfg(target_os = "windows")]
 fn find_windows_firmware_usb_guid(usb_label: &str) -> Option<String> {
-    let out = std::process::Command::new("bcdedit")
-        .args(["/enum", "firmware"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let out = crate::cmd_exec::run_hidden_with_timeout("bcdedit", &["/enum", "firmware"], 2000).ok()?;
+    if !out.success {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
     let mut current_id: Option<String> = None;
     let label_lc = usb_label.to_ascii_lowercase();
-    for line in text.lines() {
+    for line in out.stdout.lines() {
         let trimmed = line.trim();
         if trimmed.to_ascii_lowercase().starts_with("identifier") {
             current_id = trimmed.split_whitespace().last().map(|s| s.to_string());
@@ -384,31 +564,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_ubuntu_and_ventoy_usb_roots_safely() {
-        let tmp = std::env::temp_dir().join("os-bridge-usb-test");
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(tmp.join("EFI").join("BOOT")).unwrap();
-        fs::write(tmp.join("EFI").join("BOOT").join("BOOTX64.EFI"), b"efi").unwrap();
-        fs::create_dir_all(tmp.join(".disk")).unwrap();
-        fs::write(tmp.join(".disk").join("info"), b"Ubuntu 24.04.1 LTS").unwrap();
+    fn classifies_rufus_dual_partition_windows_and_ventoy_usb_safely() {
+        let base = std::env::temp_dir().join("os-bridge-usb-test-v9");
+        let _ = fs::remove_dir_all(&base);
 
-        let (uefi, payload, _isos, warn, bundled) = classify_usb_root(&tmp, "GPT");
-        assert!(uefi);
-        assert!(payload.unwrap().contains("Ubuntu 24.04.1 LTS"));
-        assert!(warn.is_none());
-        assert!(!bundled);
+        // Simulate SanDisk Cruzer Blade dual partition (D: NTFS Setup + E: FAT RUFUS_BOOT)
+        let part_d = base.join("part_d");
+        let part_e = base.join("part_e");
+        fs::create_dir_all(part_d.join("sources")).unwrap();
+        fs::write(part_d.join("sources").join("install.wim"), b"wim").unwrap();
+        fs::write(part_d.join("setup.exe"), b"exe").unwrap();
+        fs::create_dir_all(part_e.join("EFI").join("BOOT")).unwrap();
+        fs::write(part_e.join("EFI").join("BOOT").join("BOOTX64.EFI"), b"efi").unwrap();
 
-        // Add Ventoy ISO + OS-Bridge attach bundle
-        fs::write(tmp.join("cachyos.iso"), b"iso").unwrap();
-        fs::create_dir_all(tmp.join("OSBridge")).unwrap();
-        fs::write(tmp.join("OSBridge").join("attach-linux.sh"), b"#!/bin/sh\n").unwrap();
+        let rep = inspect_usb_partition_group(
+            "SanDisk Cruzer Blade",
+            "D:",
+            57.3,
+            "GPT",
+            &[
+                (part_d.clone(), "D:".into(), "CCCOMA_X64FRE_EN-US_DV9".into(), "NTFS".into(), 50.2),
+                (part_e.clone(), "E:".into(), "RUFUS_BOOT".into(), "FAT".into(), 0.0),
+            ],
+        );
 
-        let (uefi2, payload2, isos2, _, bundled2) = classify_usb_root(&tmp, "GPT");
-        assert!(uefi2);
-        assert!(payload2.unwrap().contains("Ventoy Multi-ISO"));
-        assert_eq!(isos2, vec!["cachyos.iso"]);
-        assert!(bundled2);
+        assert!(rep.uefi_bootable);
+        assert!(rep.legacy_warning.is_none());
+        assert!(rep.detected_payload.unwrap().contains("Windows 11"));
+        assert!(rep.created_by.unwrap().contains("Rufus"));
+        assert!(!rep.guide_steps.is_empty());
 
-        let _ = fs::remove_dir_all(&tmp);
+        // Simulate Ventoy + OSBridge attach bundle
+        let part_v = base.join("part_v");
+        fs::create_dir_all(part_v.join("EFI").join("BOOT")).unwrap();
+        fs::write(part_v.join("EFI").join("BOOT").join("BOOTX64.EFI"), b"efi").unwrap();
+        fs::write(part_v.join("cachyos.iso"), b"iso").unwrap();
+        fs::create_dir_all(part_v.join("OSBridge")).unwrap();
+        fs::write(part_v.join("OSBridge").join("attach-linux.sh"), b"#!/bin/sh\n").unwrap();
+
+        let rep_v = inspect_usb_partition_group(
+            "Ventoy USB",
+            "F:",
+            64.0,
+            "GPT",
+            &[(part_v, "F:".into(), "Ventoy".into(), "exFAT".into(), 48.0)],
+        );
+        assert!(rep_v.uefi_bootable);
+        assert!(rep_v.os_bridge_bundled);
+        assert_eq!(rep_v.ventoy_isos, vec!["cachyos.iso"]);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

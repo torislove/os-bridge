@@ -268,11 +268,16 @@ export interface UsbDriveReport {
   free_gb: number;
   filesystem: string;
   partition_style: string;
+  partitions_summary: string;
+  created_by: string | null;
   uefi_bootable: boolean;
   detected_payload: string | null;
   ventoy_isos: string[];
   legacy_warning: string | null;
   os_bridge_bundled: boolean;
+  guide_title: string;
+  guide_steps: string[];
+  recommended_action: string;
   is_preview: boolean;
 }
 

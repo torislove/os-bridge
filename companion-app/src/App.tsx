@@ -99,6 +99,7 @@ function MacOsStyleSwitcher() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [explainerOpen, setExplainerOpen] = useState(false);
   const [installerOpen, setInstallerOpen] = useState(false);
+  const [installerInitialStep, setInstallerInitialStep] = useState<1 | 2 | 3 | 4>(1);
   const [ccOpen, setCcOpen] = useState(false);
   const [ccTab, setCcTab] = useState<ControlCenterTab>("wifi");
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -139,6 +140,12 @@ function MacOsStyleSwitcher() {
 
   useEffect(() => {
     void refreshAll();
+    const usbPoll = setInterval(() => {
+      void inspectUsbDrives()
+        .then(setUsbReport)
+        .catch(() => {});
+    }, 4500);
+    return () => clearInterval(usbPoll);
   }, [refreshAll]);
 
   useEffect(() => {
@@ -418,13 +425,14 @@ function MacOsStyleSwitcher() {
             </section>
 
             {/* macOS Apple-Boot-Picker Squircle OS Cards */}
-            <section
-              aria-label="Available operating systems to switch to"
-              className={`grid gap-3.5 ${
-                isFullscreen ? "sm:grid-cols-3" : "sm:grid-cols-2"
-              }`}
-            >
-              {otherEntries.map((entry, idx) => {
+            {otherEntries.length > 0 ? (
+              <section
+                aria-label="Available operating systems to switch to"
+                className={`grid gap-3.5 ${
+                  isFullscreen ? "sm:grid-cols-3" : "sm:grid-cols-2"
+                }`}
+              >
+                {otherEntries.map((entry, idx) => {
                 const isSelected = selectedEntry?.id === entry.id;
                 const isHibernated = overview.config.hibernated_os.some(
                   (h) => h.toLowerCase() === entry.id.toLowerCase()
@@ -477,7 +485,31 @@ function MacOsStyleSwitcher() {
                   </button>
                 );
               })}
-            </section>
+              </section>
+            ) : (
+              <section className="liquid-glass-card animate-soft-reveal rounded-3xl border border-white/15 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="text-sm font-semibold text-white">
+                      Ready to Add Ubuntu, CachyOS, or Fedora Alongside {overview.current_os_name}
+                    </div>
+                    <p className="mt-1 text-xs text-slate-300">
+                      Only {overview.current_os_name} is installed right now. Once you install a second OS, its big squircle icon appears right here for 1-click switching!
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInstallerInitialStep(3);
+                      setInstallerOpen(true);
+                    }}
+                    className="rounded-full bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-lg shadow-sky-500/20 hover:bg-sky-400"
+                  >
+                    Start Guided Install &amp; Partition
+                  </button>
+                </div>
+              </section>
+            )}
 
             {/* macOS Liquid Glass Action Pill Bar */}
             {selectedEntry && (
@@ -631,7 +663,10 @@ function MacOsStyleSwitcher() {
 
               <button
                 type="button"
-                onClick={() => setInstallerOpen(true)}
+                onClick={() => {
+                  setInstallerInitialStep((usbReport?.drives.length ?? 0) > 0 ? 2 : 1);
+                  setInstallerOpen(true);
+                }}
                 title="Detect bootable USB pendrives, open Rufus, or safely partition disk"
                 className={`liquid-glass-pill group flex items-center gap-2.5 rounded-2xl border px-3 py-2 text-left transition ${
                   (usbReport?.bootable_count ?? 0) > 0
@@ -653,33 +688,89 @@ function MacOsStyleSwitcher() {
               </button>
             </section>
 
-            {/* Bootable Pendrive Quick-Boot Pill */}
-            {usbReport?.drives.find((d) => d.uefi_bootable && !d.is_preview) && (
-              <div className="liquid-glass animate-soft-reveal flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-400/35 px-4 py-2.5 text-xs">
-                <span className="text-emerald-200">
-                  Bootable Pendrive Detected:{" "}
-                  <strong className="text-white">
-                    {usbReport.drives.find((d) => d.uefi_bootable && !d.is_preview)?.detected_payload}
-                  </strong>
-                </span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const usb = usbReport.drives.find((d) => d.uefi_bootable && !d.is_preview);
-                    if (!usb) return;
-                    try {
-                      const msg = await bootFromUsbNext(usb.id);
-                      setFeedback({ message: msg });
-                    } catch (e) {
-                      setFeedback({ message: String(e) });
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 rounded-full bg-emerald-500 px-3.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
-                >
-                  <Power className="h-3 w-3" />
-                  Boot Pendrive Now
-                </button>
-              </div>
+            {/* Attached USB Pendrive Inspector & Guided Next Steps */}
+            {usbReport && usbReport.drives.length > 0 && (
+              <section className="space-y-2.5">
+                {usbReport.drives.map((usb) => (
+                  <div
+                    key={usb.id}
+                    className="liquid-glass animate-soft-reveal rounded-3xl border border-emerald-400/35 p-4 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-white">
+                          <Usb className="h-4 w-4 text-emerald-400" />
+                          <span>{usb.guide_title}</span>
+                          {usb.uefi_bootable && (
+                            <span className="rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                              UEFI Bootable Ready ✓
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1 text-[11px] text-sky-300">
+                          {usb.size_gb.toFixed(1)} GB • {usb.partition_style} • {usb.partitions_summary}
+                        </div>
+                      </div>
+                    </div>
+
+                    <ul className="space-y-1 text-xs text-slate-200">
+                      {usb.guide_steps.map((stepText) => (
+                        <li key={stepText} className="leading-relaxed">
+                          {stepText}
+                        </li>
+                      ))}
+                    </ul>
+
+                    {usb.legacy_warning && (
+                      <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                        {usb.legacy_warning}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      {usb.uefi_bootable && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const msg = await bootFromUsbNext(usb.id);
+                              setFeedback({ message: msg });
+                            } catch (e) {
+                              setFeedback({ message: String(e) });
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+                        >
+                          <Power className="h-3.5 w-3.5" />
+                          Boot Pendrive Next
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInstallerInitialStep(2);
+                          setInstallerOpen(true);
+                        }}
+                        className="rounded-full bg-sky-500/20 px-3.5 py-1.5 text-xs font-semibold text-sky-200 ring-1 ring-sky-400/35 hover:bg-sky-500/30"
+                      >
+                        Open Rufus &amp; USB Tools
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInstallerInitialStep(3);
+                          setInstallerOpen(true);
+                        }}
+                        className="rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/15"
+                      >
+                        Auto-Partition Disk Space
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </section>
             )}
 
             {/* Quiet Feedback & Dismissible Alerts */}
@@ -768,7 +859,10 @@ function MacOsStyleSwitcher() {
       <ExplainerModal
         open={explainerOpen}
         onClose={() => setExplainerOpen(false)}
-        onOpenInstaller={() => setInstallerOpen(true)}
+        onOpenInstaller={() => {
+          setInstallerInitialStep(1);
+          setInstallerOpen(true);
+        }}
       />
 
       <ControlCenterDrawer
@@ -784,6 +878,7 @@ function MacOsStyleSwitcher() {
 
       <OsInstallerModal
         open={installerOpen}
+        initialStep={installerInitialStep}
         onClose={() => {
           setInstallerOpen(false);
           void refreshAll();

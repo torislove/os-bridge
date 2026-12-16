@@ -1,3 +1,4 @@
+use crate::cmd_exec::run_hidden_with_timeout;
 use os_bridge_shared::{BridgeConfig, OsEntry, WINDOWS_EFI_PATH};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,11 +44,8 @@ impl EspSession {
                 if root.exists() {
                     continue;
                 }
-                if let Ok(out) = std::process::Command::new("mountvol")
-                    .args([&drive, "/S"])
-                    .output()
-                {
-                    if out.status.success() && root.join("EFI").exists() {
+                if let Ok(out) = run_hidden_with_timeout("mountvol", &[&drive, "/S"], 1200) {
+                    if out.success && root.join("EFI").exists() {
                         return Self {
                             root,
                             temp_drive: Some(drive),
@@ -68,9 +66,7 @@ impl Drop for EspSession {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
         if let Some(drive) = self.temp_drive.take() {
-            let _ = std::process::Command::new("mountvol")
-                .args([&drive, "/D"])
-                .output();
+            let _ = run_hidden_with_timeout("mountvol", &[&drive, "/D"], 1200);
         }
     }
 }

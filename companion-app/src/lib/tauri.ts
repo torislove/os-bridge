@@ -712,25 +712,10 @@ export async function openExternalUrl(url: string): Promise<void> {
 export async function inspectUsbDrives(): Promise<UsbInspectionReport> {
   if (!isTauriRuntime()) {
     return {
-      dry_run: true,
-      bootable_count: 1,
-      summary: "1 bootable UEFI pendrive detected and ready to launch without pressing F12.",
-      drives: [
-        {
-          id: "USB-PREVIEW",
-          label: "Ubuntu + OS-Bridge USB",
-          size_gb: 32,
-          free_gb: 26.4,
-          filesystem: "FAT32",
-          partition_style: "GPT",
-          uefi_bootable: true,
-          detected_payload: "Ubuntu 24.04 LTS Live Installer",
-          ventoy_isos: [],
-          legacy_warning: null,
-          os_bridge_bundled: true,
-          is_preview: true,
-        },
-      ],
+      dry_run: false,
+      bootable_count: 0,
+      summary: "No USB pendrive attached.",
+      drives: [],
     };
   }
   return invoke<UsbInspectionReport>("inspect_usb_drives_cmd");

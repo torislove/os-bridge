@@ -224,14 +224,20 @@ fn extract_efi_vendor_folder(efi_path: &str) -> Option<String> {
     Some(folder.to_string())
 }
 
-fn detect_removable_usb_drives(dry_run: bool) -> Vec<RemovableUsbDrive> {
+fn detect_removable_usb_drives(_dry_run: bool) -> Vec<RemovableUsbDrive> {
     let mut list = Vec::new();
     #[cfg(target_os = "windows")]
-    {
-        if let Ok(out) = run_hidden_powershell(
-            "Get-Volume | Where-Object { $_.DriveType -eq 'Removable' -and $_.DriveLetter } | ForEach-Object { \"$($_.DriveLetter):|$($_.FileSystemLabel)|$([math]::Round($_.Size / 1GB, 1))\" }",
-            2500,
-        ) {
+    if !cfg!(test) {
+        let script = r#"
+Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
+  $d = $_
+  $dl = (Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | Select-Object -First 1).DriveLetter
+  if ($dl) {
+    "$($dl):|$($d.FriendlyName)|$([math]::Round($d.Size / 1GB, 1))"
+  }
+}
+"#;
+        if let Ok(out) = run_hidden_powershell(script, 2500) {
             if out.success {
                 for line in out.stdout.lines() {
                     let parts: Vec<&str> = line.trim().split('|').collect();
@@ -249,14 +255,6 @@ fn detect_removable_usb_drives(dry_run: bool) -> Vec<RemovableUsbDrive> {
                 }
             }
         }
-    }
-
-    if list.is_empty() && dry_run {
-        list.push(RemovableUsbDrive {
-            id: "USB-PREVIEW".into(),
-            label: "Removable USB Pendrive (Preview)".into(),
-            size_gb: 32.0,
-        });
     }
 
     list

@@ -36,6 +36,7 @@ import { OsIcon3D } from "./OsIcon3D";
 
 interface OsInstallerModalProps {
   open: boolean;
+  initialStep?: 1 | 2 | 3 | 4;
   onClose: () => void;
 }
 
@@ -77,8 +78,12 @@ const OS_CATALOG = [
   },
 ];
 
-export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({ open, onClose }) => {
-  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
+  open,
+  initialStep = 1,
+  onClose,
+}) => {
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(initialStep);
   const [selectedOsId, setSelectedOsId] = useState("ubuntu");
   const [isoPath, setIsoPath] = useState("");
   const [usbReport, setUsbReport] = useState<UsbInspectionReport | null>(null);
@@ -108,8 +113,9 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({ open, onClos
 
   useEffect(() => {
     if (!open) return;
+    setStep(initialStep);
     void loadAll();
-  }, [open, loadAll]);
+  }, [open, initialStep, loadAll]);
 
   useEffect(() => {
     if (!open || !diskLayout) return;
@@ -316,6 +322,16 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({ open, onClos
                               {d.detected_payload ?? "Blank / standard USB storage"}
                               {d.os_bridge_bundled && " • OS-Bridge Auto-Attach Bundled ✓"}
                             </div>
+                            <div className="mt-0.5 text-[10px] text-slate-400">
+                              Partitions: {d.partitions_summary}
+                            </div>
+                            {d.guide_steps.length > 0 && (
+                              <ul className="mt-1.5 space-y-0.5 text-[11px] text-slate-300">
+                                {d.guide_steps.map((gs) => (
+                                  <li key={gs}>• {gs}</li>
+                                ))}
+                              </ul>
+                            )}
                             {d.ventoy_isos.length > 0 && (
                               <div className="mt-1 text-[10px] text-slate-400">
                                 Ventoy ISOs: {d.ventoy_isos.join(", ")}

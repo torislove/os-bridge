@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Resolves whether host mutations (real ESP writes, Registry, powercfg, systemctl) are blocked.
+/// Resolves whether host mutations are simulated (true ONLY inside unit tests or when `OS_BRIDGE_DRY_RUN=1`).
 pub fn is_dry_run() -> bool {
     if let Ok(val) = env::var("OS_BRIDGE_DRY_RUN") {
         if val == "1" || val.eq_ignore_ascii_case("true") {
@@ -15,15 +15,7 @@ pub fn is_dry_run() -> bool {
         }
     }
 
-    if cfg!(test) {
-        return true;
-    }
-
-    if cfg!(debug_assertions) {
-        return env::var("OS_BRIDGE_ALLOW_HOST_MUTATION").as_deref() != Ok("1");
-    }
-
-    false
+    cfg!(test)
 }
 
 fn sandbox_esp_root() -> PathBuf {
@@ -74,7 +66,15 @@ fn live_or_sandbox_esp_root() -> PathBuf {
         return PathBuf::from("/boot/efi");
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+            return PathBuf::from(local_app_data).join("OS-Bridge").join("esp-cache");
+        }
+        sandbox_esp_root()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         sandbox_esp_root()
     }
@@ -106,7 +106,15 @@ pub fn load_config() -> Result<(BridgeConfig, PathBuf), String> {
             BridgeConfig::from_json_bytes(&bytes)
                 .map_err(|e| format!("Failed to parse {}: {e}", cfg_path.display()))?
         } else {
-            BridgeConfig::default()
+            let mut base = BridgeConfig::default();
+            // On live host without an existing bridge.json, only keep actually present OSes (plus scanned ESP entries below)
+            if cfg!(target_os = "windows") {
+                base.entries.retain(|e| e.id.eq_ignore_ascii_case("windows"));
+                base.default_os = "windows".into();
+            } else if cfg!(target_os = "linux") {
+                base.entries.clear();
+            }
+            base
         };
 
         let scanned = scan_esp_for_os_entries(&session.root);
