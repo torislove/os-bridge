@@ -536,7 +536,7 @@ Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
   "$($d.FriendlyName)`t$([math]::Round($d.Size/1GB,1))`t$($d.PartitionStyle)`t$vols"
 }
 "#;
-        let res = run_hidden_powershell(script, 8000)?;
+        let res = run_hidden_powershell(script, 20000)?;
         if !res.success {
             return Err("PowerShell USB scan failed".into());
         }

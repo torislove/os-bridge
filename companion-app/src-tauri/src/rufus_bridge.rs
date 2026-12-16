@@ -220,7 +220,7 @@ $sizeMb = if ($disk.Size -gt ([int64]31 * 1GB)) {{ 30720 }} else {{ 0 }}
 "$($disk.Number)|$sizeMb|$($disk.FriendlyName)"
 "#
     );
-    let resolved = crate::cmd_exec::run_hidden_powershell(&resolve_ps, 12000)?;
+    let resolved = crate::cmd_exec::run_hidden_powershell(&resolve_ps, 25000)?;
     if !resolved.success {
         return Err(format!(
             "Could not verify USB disk for {dl_clean}: {}",
@@ -236,21 +236,46 @@ $sizeMb = if ($disk.Size -gt ([int64]31 * 1GB)) {{ 30720 }} else {{ 0 }}
         .ok_or_else(|| format!("Safety refusal: invalid USB disk number parsed from '{line}'."))?;
     let size_mb: u64 = cols.get(1).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
 
-    // Step 2: Run diskpart cleanly to release dual-partition/Explorer/AV locks (offline -> online -> clean)
+    // Enforce valid 11-char FAT32 label
+    let safe_label: String = volume_label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(11)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let safe_label = if safe_label.is_empty() {
+        "OSBRIDGEUSB".to_string()
+    } else {
+        safe_label
+    };
+
+    // Step 2: Release existing drive letters cleanly on THIS verified USB disk only, then run diskpart
+    // (Note: `offline disk` is intentionally omitted because Windows VDS rejects `offline` on Removable flash drives.)
+    let umount_ps = format!(
+        r#"
+$disk = Get-Disk -Number {disk_num} -ErrorAction Stop
+if ($disk.BusType -ne 'USB' -or $disk.Number -le 0) {{ throw "Safety Refusal: Not USB!" }}
+Get-Partition -DiskNumber {disk_num} -ErrorAction SilentlyContinue | Where-Object {{ $_.DriveLetter }} | ForEach-Object {{
+  mountvol "$($_.DriveLetter):" /D 2>$null
+}}
+"#
+    );
+    let _ = crate::cmd_exec::run_hidden_powershell(&umount_ps, 15000);
+
     let create_part_cmd = if size_mb > 0 {
         format!("create partition primary size={size_mb}")
     } else {
         "create partition primary".to_string()
     };
     let dp_script = format!(
-        "select disk {disk_num}\r\nattributes disk clear readonly\r\noffline disk\r\nonline disk\r\nclean\r\nconvert gpt\r\n{create_part_cmd}\r\nformat fs=fat32 quick label={volume_label}\r\nassign\r\nexit\r\n"
+        "select disk {disk_num}\r\nattributes disk clear readonly\r\nclean\r\nconvert gpt\r\n{create_part_cmd}\r\nformat fs=fat32 quick label={safe_label}\r\nassign\r\nexit\r\n"
     );
     let dp_path = std::env::temp_dir().join(format!("osbridge_dp_{}.txt", std::process::id()));
     fs::write(&dp_path, dp_script)
         .map_err(|e| format!("Failed to prepare USB format script: {e}"))?;
 
     let dp_path_str = dp_path.display().to_string();
-    let dp_out = crate::cmd_exec::run_hidden_with_timeout("diskpart", &["/s", &dp_path_str], 45000);
+    let dp_out = crate::cmd_exec::run_hidden_with_timeout("diskpart", &["/s", &dp_path_str], 60000);
     let _ = fs::remove_file(&dp_path);
 
     let dp_res = dp_out?;
@@ -262,6 +287,7 @@ $disk = Get-Disk -Number {disk_num} -ErrorAction Stop
 if ($disk.BusType -ne 'USB' -or $disk.Number -le 0) {{ throw "Safety Refusal: Not USB!" }}
 Set-Disk -Number $disk.Number -IsReadOnly $false -ErrorAction SilentlyContinue
 Clear-Disk -Number $disk.Number -RemoveData -RemoveOEM -Confirm:$false -ErrorAction Stop
+Start-Sleep -Milliseconds 700
 Initialize-Disk -Number $disk.Number -PartitionStyle GPT -ErrorAction Stop
 $maxFatBytes = [int64]31 * 1GB
 if ($disk.Size -gt $maxFatBytes) {{
@@ -269,11 +295,11 @@ if ($disk.Size -gt $maxFatBytes) {{
 }} else {{
   $p = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
 }}
-Format-Volume -Partition $p -FileSystem FAT32 -NewFileSystemLabel '{volume_label}' -Confirm:$false | Out-Null
+Format-Volume -Partition $p -FileSystem FAT32 -NewFileSystemLabel '{safe_label}' -Confirm:$false | Out-Null
 "$($p.DriveLetter):"
 "#
         );
-        let fb = crate::cmd_exec::run_hidden_powershell(&fallback_ps, 35000)?;
+        let fb = crate::cmd_exec::run_hidden_powershell(&fallback_ps, 45000)?;
         if !fb.success {
             return Err(format!(
                 "USB format failed cleanly without altering your PC SSD ({} {}). Close any File Explorer windows open on that USB drive and retry.",
@@ -300,7 +326,7 @@ if ($part -and -not $part.DriveLetter) {{
 if ($part.DriveLetter) {{ "$($part.DriveLetter):" }}
 "#
     );
-    let letter_out = crate::cmd_exec::run_hidden_powershell(&letter_ps, 12000)?;
+    let letter_out = crate::cmd_exec::run_hidden_powershell(&letter_ps, 20000)?;
     let new_letter = letter_out
         .stdout
         .lines()
@@ -334,7 +360,7 @@ pub fn format_usb_for_linux(usb_id: &str, confirm_phrase: &str) -> Result<String
 
     if is_dry_run() {
         return Ok(format!(
-            "[Dry-Run] Validated USB-only guard for '{}' ({}). Would format to clean GPT + FAT32 ('OSBRIDGE_USB') and copy OS-Bridge installer kit onto it.",
+            "[Dry-Run] Validated USB-only guard for '{}' ({}). Would format to clean GPT + FAT32 ('OSBRIDGEUSB') and copy OS-Bridge installer kit onto it.",
             drive.label, drive.id
         ));
     }
@@ -342,7 +368,7 @@ pub fn format_usb_for_linux(usb_id: &str, confirm_phrase: &str) -> Result<String
     #[cfg(target_os = "windows")]
     {
         let dl_clean = drive.id.trim_end_matches('\\').trim_end_matches(':');
-        let new_letter = format_usb_via_diskpart(dl_clean, "OSBRIDGE_USB")
+        let new_letter = format_usb_via_diskpart(dl_clean, "OSBRIDGEUSB")
             .map_err(|e| format!("Could not format USB '{}': {e}", drive.label))?;
         let bundle_msg = bundle_os_bridge_on_usb(&new_letter)
             .unwrap_or_else(|e| format!("Formatted OK (bundle note: {e})"));
