@@ -76,6 +76,13 @@ function resolveTheme(kind: string): IconTheme {
         bgTo: "#0D0F29",
         ring: "rgba(165, 180, 252, 0.45)",
       };
+    case "ryoku":
+      return {
+        glow: "rgba(20, 184, 166, 0.52)",
+        bgFrom: "#0C3B3E",
+        bgTo: "#05191C",
+        ring: "rgba(94, 234, 212, 0.5)",
+      };
     default:
       return {
         glow: "rgba(148, 163, 184, 0.38)",
@@ -100,6 +107,8 @@ export const OsIcon3D: React.FC<OsIcon3DProps> = ({
     ? "windows"
     : normalized.includes("ubuntu") || normalized.includes("pop") || normalized.includes("mint")
     ? "ubuntu"
+    : normalized.includes("ryoku")
+    ? "ryoku"
     : normalized.includes("cachy")
     ? "cachyos"
     : normalized.includes("manjaro")
@@ -197,6 +206,11 @@ export const OsIcon3D: React.FC<OsIcon3DProps> = ({
               <stop offset="55%" stopColor="#6366F1" />
               <stop offset="100%" stopColor="#4338CA" />
             </linearGradient>
+            <linearGradient id={`ryo-${uid}`} x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stopColor="#99F6E4" />
+              <stop offset="55%" stopColor="#14B8A6" />
+              <stop offset="100%" stopColor="#0F766E" />
+            </linearGradient>
             <linearGradient id={`lin-${uid}`} x1="0" y1="0" x2="1" y2="1">
               <stop offset="0%" stopColor="#FFFFFF" />
               <stop offset="60%" stopColor="#94A3B8" />
@@ -284,6 +298,26 @@ export const OsIcon3D: React.FC<OsIcon3DProps> = ({
             </g>
           )}
 
+          {kind === "ryoku" && (
+            <g>
+              <polygon
+                points="32,7 54,19 54,45 32,57 10,45 10,19"
+                fill={`url(#ryo-${uid})`}
+                opacity="0.22"
+                stroke={`url(#ryo-${uid})`}
+                strokeWidth="3.5"
+              />
+              <path
+                d="M23 43 V21 h12 c5 0 8 3 8 7 c0 4-3 7-8 7 h-12 M34 35 l9 8"
+                fill="none"
+                stroke="#CCFBF1"
+                strokeWidth="4.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </g>
+          )}
+
           {![
             "windows",
             "ubuntu",
@@ -294,6 +328,7 @@ export const OsIcon3D: React.FC<OsIcon3DProps> = ({
             "debian",
             "opensuse",
             "nixos",
+            "ryoku",
           ].includes(kind) && (
             <g>
               <polygon points="32,8 53,20 32,32 11,20" fill={`url(#lin-${uid})`} />

@@ -204,6 +204,78 @@ pub fn bundle_os_bridge_on_usb(usb_id: &str) -> Result<String, String> {
     ))
 }
 
+/// Safely wipes & formats ONLY a verified physical USB pendrive (`BusType == "USB"`) into a clean
+/// GPT + FAT32 UEFI-ready Linux drive (`<= 31 GB` partition so Windows FAT32 format always works),
+/// then bundles OS-Bridge (`uefi-bridge.efi`, `attach-linux.sh`, guide) onto it.
+pub fn format_usb_for_linux(usb_id: &str, confirm_phrase: &str) -> Result<String, String> {
+    if !confirm_phrase.trim().eq_ignore_ascii_case("FORMAT USB") {
+        return Err(
+            "Type 'FORMAT USB' to confirm formatting this removable USB pendrive (all existing files on this pendrive will be erased).".into(),
+        );
+    }
+
+    let report = inspect_usb_drives();
+    let drive = report
+        .drives
+        .iter()
+        .find(|d| d.id.eq_ignore_ascii_case(usb_id) || d.partitions_summary.contains(usb_id))
+        .ok_or_else(|| {
+            "Safety block: Target drive is not an attached removable USB pendrive. Internal SSDs are locked safe.".to_string()
+        })?;
+
+    if is_dry_run() {
+        return Ok(format!(
+            "[Dry-Run] Validated USB-only guard for '{}' ({}). Would format to clean GPT + FAT32 ('OSBRIDGE_USB') and copy OS-Bridge installer kit onto it.",
+            drive.label, drive.id
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let dl_clean = drive.id.trim_end_matches('\\').trim_end_matches(':');
+        // Double-safety check inside PowerShell: locate physical disk ONLY if BusType -eq 'USB'
+        let ps = format!(
+            r#"
+$part = Get-Partition -DriveLetter '{dl_clean}' -ErrorAction Stop | Select-Object -First 1
+$disk = Get-Disk -Number $part.DiskNumber -ErrorAction Stop
+if ($disk.BusType -ne 'USB') {{ throw "Safety Refusal: Disk $($disk.Number) ($($disk.FriendlyName)) is NOT a USB bus device!" }}
+Clear-Disk -Number $disk.Number -RemoveData -RemoveOEM -Confirm:$false
+Initialize-Disk -Number $disk.Number -PartitionStyle GPT
+$maxFatBytes = [int64]31 * 1GB
+if ($disk.Size -gt $maxFatBytes) {{
+  $newPart = New-Partition -DiskNumber $disk.Number -Size $maxFatBytes -AssignDriveLetter
+}} else {{
+  $newPart = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
+}}
+Format-Volume -Partition $newPart -FileSystem FAT32 -NewFileSystemLabel 'OSBRIDGE_USB' -Confirm:$false | Out-Null
+"$($newPart.DriveLetter):"
+"#
+        );
+        let out = crate::cmd_exec::run_hidden_powershell(&ps, 30000)?;
+        if !out.success {
+            return Err(format!(
+                "Could not format USB '{}': {}. Check Admin permissions or close Explorer windows using that USB.",
+                drive.label,
+                out.stderr.trim()
+            ));
+        }
+
+        let new_letter = out.stdout.lines().last().map(str::trim).unwrap_or(&drive.id).to_string();
+        let bundle_msg = bundle_os_bridge_on_usb(&new_letter)
+            .unwrap_or_else(|e| format!("Formatted OK (bundle note: {e})"));
+
+        return Ok(format!(
+            "Formatted '{}' cleanly to GPT + FAT32 on {new_letter}! {bundle_msg} Now launch Rufus with your Ryoku/Ubuntu ISO to make it bootable.",
+            drive.label
+        ));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Interactive USB wipe/format is currently implemented for Windows hosts; use Rufus / GParted / Disks on Linux.".into())
+    }
+}
+
 fn locate_uefi_bridge_binary() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {

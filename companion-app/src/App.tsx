@@ -27,6 +27,7 @@ import {
 import { ExplainerModal } from "./components/ExplainerModal";
 import { OsIcon3D } from "./components/OsIcon3D";
 import { OsInstallerModal } from "./components/OsInstallerModal";
+import { SameOsPopup } from "./components/SameOsPopup";
 import { SettingsModal } from "./components/SettingsModal";
 import { SupportModal } from "./components/SupportModal";
 import { TitleBar } from "./components/TitleBar";
@@ -114,6 +115,9 @@ function MacOsStyleSwitcher() {
   const [explainerOpen, setExplainerOpen] = useState(false);
   const [installerOpen, setInstallerOpen] = useState(false);
   const [installerInitialStep, setInstallerInitialStep] = useState<1 | 2 | 3 | 4>(1);
+  const [installerInitialDistro, setInstallerInitialDistro] = useState("ryoku");
+  const [sameOsPopupUsb, setSameOsPopupUsb] = useState<string | null>(null);
+  const [dismissedSameOsIds, setDismissedSameOsIds] = useState<string[]>([]);
   const [ccOpen, setCcOpen] = useState(false);
   const [ccTab, setCcTab] = useState<ControlCenterTab>("wifi");
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -170,6 +174,21 @@ function MacOsStyleSwitcher() {
       void unlistenRefresh.then((fn) => fn());
     };
   }, [refreshAll]);
+
+  // Auto-open iOS/macOS Same-OS Popup when pendrive matches running PC OS (unless dismissed or modal open)
+  useEffect(() => {
+    if (!overview || !usbReport || installerOpen || settingsOpen || explainerOpen) return;
+    const pcFamily = overview.current_os.toLowerCase().includes("win") ? "windows" : "linux";
+    const matching = usbReport.drives.find(
+      (u) =>
+        !u.is_preview &&
+        u.detected_os_family === pcFamily &&
+        !dismissedSameOsIds.includes(u.id)
+    );
+    if (matching && sameOsPopupUsb !== matching.id) {
+      setSameOsPopupUsb(matching.id);
+    }
+  }, [overview, usbReport, installerOpen, settingsOpen, explainerOpen, dismissedSameOsIds, sameOsPopupUsb]);
 
   const toggleFullscreen = useCallback(async () => {
     if (isTauriRuntime()) {
@@ -538,6 +557,17 @@ function MacOsStyleSwitcher() {
                       </p>
                     </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInstallerInitialDistro("ryoku");
+                      setInstallerInitialStep(1);
+                      setInstallerOpen(true);
+                    }}
+                    className="rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/15"
+                  >
+                    + Add 2nd / 3rd OS
+                  </button>
                 </section>
 
                 {/* Other Installed OS Cards (or Clean Dual-Boot Starter Card) */}
@@ -775,23 +805,31 @@ function MacOsStyleSwitcher() {
                           key={usb.id}
                           className="rounded-2xl border border-emerald-400/35 bg-slate-950/55 p-4 space-y-2.5"
                         >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div>
-                              <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-white">
-                                <span>{usb.guide_title}</span>
-                                {usb.uefi_bootable && (
-                                  <span className="rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[10px] text-emerald-300">
-                                    Bootable Ready ✓
-                                  </span>
-                                )}
-                                {usb.os_bridge_bundled && (
-                                  <span className="rounded-full bg-sky-500/20 px-2.5 py-0.5 text-[10px] text-sky-300">
-                                    OS-Bridge Inside USB ✓
-                                  </span>
-                                )}
-                              </div>
-                              <div className="mt-1 text-[11px] text-sky-300">
-                                {usb.size_gb.toFixed(1)} GB • {usb.partition_style} • {usb.partitions_summary}
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex items-center gap-3.5">
+                              <OsIcon3D
+                                icon={usb.detected_os_icon}
+                                osId={usb.detected_os_id ?? usb.detected_os_icon}
+                                size={64}
+                                active={usb.uefi_bootable}
+                              />
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-white">
+                                  <span>{usb.guide_title}</span>
+                                  {usb.uefi_bootable && (
+                                    <span className="rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[10px] text-emerald-300">
+                                      Bootable Ready ✓
+                                    </span>
+                                  )}
+                                  {usb.os_bridge_bundled && (
+                                    <span className="rounded-full bg-sky-500/20 px-2.5 py-0.5 text-[10px] text-sky-300">
+                                      OS-Bridge Inside USB ✓
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-1 text-[11px] text-sky-300">
+                                  {usb.size_gb.toFixed(1)} GB • {usb.partition_style} • {usb.partitions_summary}
+                                </div>
                               </div>
                             </div>
                           </div>
@@ -851,13 +889,27 @@ function MacOsStyleSwitcher() {
                             <button
                               type="button"
                               onClick={() => {
-                                setInstallerInitialStep(2);
+                                setInstallerInitialDistro("ryoku");
+                                setInstallerInitialStep(1);
                                 setInstallerOpen(true);
                               }}
                               className="rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/15"
                             >
-                              Flash Linux with Rufus
+                              Download Ryoku / Linux &amp; Format USB
                             </button>
+
+                            {usb.detected_os_family ===
+                              (overview.current_os.toLowerCase().includes("win")
+                                ? "windows"
+                                : "linux") && (
+                              <button
+                                type="button"
+                                onClick={() => setSameOsPopupUsb(usb.id)}
+                                className="rounded-full border border-amber-400/40 bg-amber-500/15 px-3.5 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
+                              >
+                                Format to Other OS
+                              </button>
+                            )}
                           </div>
                         </div>
                       ))}
@@ -869,7 +921,7 @@ function MacOsStyleSwitcher() {
                   )}
                 </section>
 
-                {/* Part B: ALL Real Physical SSDs & Partitions */}
+                {/* Part B: ALL Real Physical SSDs & Partitions + BitLocker Guard */}
                 <section className="liquid-glass rounded-3xl border border-white/15 p-5 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -877,6 +929,17 @@ function MacOsStyleSwitcher() {
                       <h2 className="text-sm font-bold text-white">
                         Your Real PC SSDs &amp; Storage
                       </h2>
+                      {diskLayout && (
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                            diskLayout.bitlocker.protection_on
+                              ? "bg-amber-500/20 text-amber-300"
+                              : "bg-emerald-500/20 text-emerald-300"
+                          }`}
+                        >
+                          {diskLayout.bitlocker.status_label}
+                        </span>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -886,7 +949,7 @@ function MacOsStyleSwitcher() {
                       }}
                       className="rounded-full bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
                     >
-                      Make Free Space for Linux
+                      BitLocker &amp; Make Free Space
                     </button>
                   </div>
 
@@ -1106,9 +1169,49 @@ function MacOsStyleSwitcher() {
         onSyncBluetooth={handleSyncBt}
       />
 
+      <SameOsPopup
+        open={Boolean(sameOsPopupUsb)}
+        currentOsName={overview?.current_os_name ?? "Windows 11"}
+        currentOsIcon={activeEntry?.icon ?? "windows"}
+        usb={usbReport?.drives.find((d) => d.id === sameOsPopupUsb) ?? null}
+        onClose={() => {
+          if (sameOsPopupUsb) {
+            setDismissedSameOsIds((prev) =>
+              prev.includes(sameOsPopupUsb) ? prev : [...prev, sameOsPopupUsb]
+            );
+          }
+          setSameOsPopupUsb(null);
+        }}
+        onChooseLinuxAndFlash={(distroId) => {
+          if (sameOsPopupUsb) {
+            setDismissedSameOsIds((prev) =>
+              prev.includes(sameOsPopupUsb) ? prev : [...prev, sameOsPopupUsb]
+            );
+          }
+          setSameOsPopupUsb(null);
+          setInstallerInitialDistro(distroId);
+          setInstallerInitialStep(1);
+          setInstallerOpen(true);
+        }}
+        onBootAnyway={async (usbId) => {
+          setSameOsPopupUsb(null);
+          try {
+            const msg = await bootFromUsbNext(usbId);
+            setFeedback(msg);
+          } catch (e) {
+            setFeedback(String(e));
+          }
+        }}
+        onFormatted={(msg) => {
+          setFeedback(msg);
+          void refreshAll();
+        }}
+      />
+
       <OsInstallerModal
         open={installerOpen}
         initialStep={installerInitialStep}
+        initialDistroId={installerInitialDistro}
         onClose={() => {
           setInstallerOpen(false);
           void refreshAll();

@@ -272,6 +272,9 @@ export interface UsbDriveReport {
   created_by: string | null;
   uefi_bootable: boolean;
   detected_payload: string | null;
+  detected_os_id: string | null;
+  detected_os_icon: string;
+  detected_os_family: "windows" | "linux" | "multi" | "empty" | string;
   ventoy_isos: string[];
   legacy_warning: string | null;
   os_bridge_bundled: boolean;
@@ -338,6 +341,33 @@ export interface AdminStatus {
   message: string;
 }
 
+export interface BitLockerInfo {
+  protection_on: boolean;
+  status_label: string;
+  detail: string;
+}
+
+export interface DistroCatalogItem {
+  id: string;
+  name: string;
+  tagline: string;
+  icon: string;
+  family: "linux" | "windows" | string;
+  official_page: string;
+  direct_iso_url: string;
+  recommended_filename: string;
+  size_hint: string;
+}
+
+export interface IsoProgressEvent {
+  distro_id: string;
+  filename: string;
+  downloaded_mb: number;
+  status: "resolving" | "downloading" | "done" | "error" | "cancelled" | string;
+  file_path: string | null;
+  message: string;
+}
+
 export interface DiskLayoutReport {
   dry_run: boolean;
   disk_name: string;
@@ -348,6 +378,7 @@ export interface DiskLayoutReport {
   min_drive_gb: number;
   max_shrinkable_gb: number;
   recommended_linux_gb: number;
+  bitlocker: BitLockerInfo;
   gates_passed: boolean;
   gates: SafetyGate[];
   current_segments: PartitionSegment[];

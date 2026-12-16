@@ -110,6 +110,28 @@ const DISTRO_PRESETS: Array<{ label: string; entry: OsEntry }> = [
     },
   },
   {
+    label: "Ryoku Linux",
+    entry: {
+      id: "ryoku",
+      name: "Ryoku Linux",
+      efi_path: "\\EFI\\ryoku\\grubx64.efi",
+      icon: "ryoku",
+      os_family: "linux",
+      swap_uuid: null,
+    },
+  },
+  {
+    label: "Rocky Linux",
+    entry: {
+      id: "rocky",
+      name: "Rocky Linux 9",
+      efi_path: "\\EFI\\rocky\\grubx64.efi",
+      icon: "fedora",
+      os_family: "linux",
+      swap_uuid: null,
+    },
+  },
+  {
     label: "CachyOS",
     entry: {
       id: "cachyos",
@@ -363,7 +385,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
 
                 <label htmlFor="s-timeout" className="space-y-1 text-xs">
-                  <span className="text-slate-300">Boot picker wait time (seconds)</span>
+                  <span className="text-slate-300">
+                    Boot timer (-1 = Wait calmly, no timer)
+                  </span>
                   <input
                     id="s-timeout"
                     name="timeoutSeconds"
@@ -374,7 +398,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={(e) =>
                       setDraft({
                         ...draft,
-                        timeout_seconds: Number.parseInt(e.target.value || "0", 10),
+                        timeout_seconds: Number.parseInt(e.target.value || "-1", 10),
                       })
                     }
                     className="w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-xs text-white outline-none focus:border-sky-400"

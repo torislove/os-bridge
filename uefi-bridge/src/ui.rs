@@ -386,7 +386,7 @@ pub fn render_ui(
         (Some(sel), Some(secs)) if secs >= 0 => {
             format!("Booting {} in {}s...", sel.entry.name, secs)
         }
-        (Some(sel), _) => format!("Selected: {} (Auto-boot paused)", sel.entry.name),
+        (Some(sel), _) => format!("Ready: {} — Click or Press ENTER to Boot", sel.entry.name),
         (None, _) => format!("Press ESC to enter UEFI/BIOS Setup"),
     };
 

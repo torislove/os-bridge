@@ -7,6 +7,7 @@ import type {
   BluetoothSyncReport,
   BridgeConfig,
   DiskLayoutReport,
+  DistroCatalogItem,
   EfiSetupStatus,
   GuardActionResult,
   GuardsReport,
@@ -778,6 +779,11 @@ export async function inspectDiskLayout(): Promise<DiskLayoutReport> {
       min_drive_gb: 240,
       max_shrinkable_gb: 256,
       recommended_linux_gb: 60,
+      bitlocker: {
+        protection_on: false,
+        status_label: "BitLocker Off",
+        detail: "Open in desktop app to inspect live BitLocker status.",
+      },
       gates_passed: true,
       gates: [],
       current_segments: [],
@@ -804,6 +810,73 @@ export async function relaunchAsAdmin(): Promise<string> {
     return "Open Windows app to elevate.";
   }
   return invoke<string>("relaunch_as_admin_cmd");
+}
+
+export async function formatUsbForLinux(
+  usbId: string,
+  confirmPhrase: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `Formatted ${usbId} to FAT32 Linux USB cleanly.`;
+  }
+  return invoke<string>("format_usb_for_linux_cmd", { usbId, confirmPhrase });
+}
+
+export async function getBitLockerKey(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "Run desktop app to check live BitLocker recovery key.";
+  }
+  return invoke<string>("get_bitlocker_key_cmd");
+}
+
+export async function suspendBitLocker(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "Run desktop app to pause BitLocker safely.";
+  }
+  return invoke<string>("suspend_bitlocker_cmd");
+}
+
+export async function listDistroCatalog(): Promise<DistroCatalogItem[]> {
+  if (!isTauriRuntime()) {
+    return [
+      {
+        id: "ryoku",
+        name: "Ryoku Linux",
+        tagline: "Modern Wayland desktop built on Arch / NixOS",
+        icon: "ryoku",
+        family: "linux",
+        official_page: "https://ryoku.dev",
+        direct_iso_url: "api:github:Ryoku-dev/Ryoku-on-NixOS",
+        recommended_filename: "ryoku-linux-x86_64.iso",
+        size_hint: "~2.8 GB ISO",
+      },
+    ];
+  }
+  return invoke<DistroCatalogItem[]>("list_distro_catalog_cmd");
+}
+
+export async function findExistingIso(distroId: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("find_existing_iso_cmd", { distroId });
+}
+
+export async function downloadDistroIso(
+  distroId: string,
+  customUrl?: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    return `Started ISO download for ${distroId}`;
+  }
+  return invoke<string>("download_distro_iso_cmd", {
+    distroId,
+    customUrl: customUrl || null,
+  });
+}
+
+export async function cancelIsoDownload(): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke("cancel_iso_download_cmd");
+  }
 }
 
 export async function previewShrinkPlan(freeSpaceGb: number): Promise<ShrinkPreviewPlan> {

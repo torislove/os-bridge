@@ -8,6 +8,7 @@ mod efi_setup;
 mod esp_windows;
 mod guards;
 mod intelligence;
+mod iso_downloader;
 mod os_manager;
 mod partition;
 mod peripherals;
@@ -33,18 +34,23 @@ use guards::{
     heal_boot_order, inspect_all_guards, GuardActionResult, GuardsReport,
 };
 use intelligence::{build_switcher_overview, dismiss_notice, SwitcherOverview};
+use iso_downloader::{
+    cancel_iso_download, download_distro_iso, find_existing_downloaded_iso, list_distro_catalog,
+    DistroCatalogItem,
+};
 use os_bridge_shared::{BridgeConfig, OsEntry};
 use os_manager::{
     inspect_os_manager, prepare_usb_installer, purge_quarantined_entry, quarantine_os,
     restore_quarantined_os, OsManagerState, UsbInstallerPlan,
 };
 use partition::{
-    execute_safe_shrink, inspect_disk_layout, preview_shrink_plan, DiskLayoutReport,
-    ShrinkPreviewPlan,
+    execute_safe_shrink, get_bitlocker_recovery_key, inspect_disk_layout, preview_shrink_plan,
+    suspend_bitlocker_once, DiskLayoutReport, ShrinkPreviewPlan,
 };
 use peripherals::{inspect_all_peripherals, PeripheralsReport};
 use rufus_bridge::{
-    bundle_os_bridge_on_usb, detect_rufus, install_rufus_via_winget, launch_rufus, RufusStatus,
+    bundle_os_bridge_on_usb, detect_rufus, format_usb_for_linux, install_rufus_via_winget,
+    launch_rufus, RufusStatus,
 };
 use serde::Serialize;
 use switch::{
@@ -433,6 +439,45 @@ async fn execute_safe_shrink_cmd(
 }
 
 #[tauri::command]
+async fn format_usb_for_linux_cmd(usb_id: String, confirm_phrase: String) -> Result<String, String> {
+    run_bg_res(move || format_usb_for_linux(&usb_id, &confirm_phrase)).await
+}
+
+#[tauri::command]
+async fn get_bitlocker_key_cmd() -> Result<String, String> {
+    run_bg_res(get_bitlocker_recovery_key).await
+}
+
+#[tauri::command]
+async fn suspend_bitlocker_cmd() -> Result<String, String> {
+    run_bg_res(suspend_bitlocker_once).await
+}
+
+#[tauri::command]
+async fn list_distro_catalog_cmd() -> Result<Vec<DistroCatalogItem>, String> {
+    run_bg(list_distro_catalog).await
+}
+
+#[tauri::command]
+async fn find_existing_iso_cmd(distro_id: String) -> Result<Option<String>, String> {
+    run_bg(move || find_existing_downloaded_iso(&distro_id)).await
+}
+
+#[tauri::command]
+async fn download_distro_iso_cmd(
+    app: tauri::AppHandle,
+    distro_id: String,
+    custom_url: Option<String>,
+) -> Result<String, String> {
+    run_bg_res(move || download_distro_iso(Some(&app), &distro_id, custom_url.as_deref())).await
+}
+
+#[tauri::command]
+fn cancel_iso_download_cmd() {
+    cancel_iso_download();
+}
+
+#[tauri::command]
 fn open_main_from_tray(app: tauri::AppHandle) {
     if let Some(pop) = app.get_webview_window("tray-popover") {
         let _ = pop.hide();
@@ -672,6 +717,13 @@ pub fn run() {
             inspect_disk_layout_cmd,
             preview_shrink_cmd,
             execute_safe_shrink_cmd,
+            format_usb_for_linux_cmd,
+            get_bitlocker_key_cmd,
+            suspend_bitlocker_cmd,
+            list_distro_catalog_cmd,
+            find_existing_iso_cmd,
+            download_distro_iso_cmd,
+            cancel_iso_download_cmd,
             open_main_from_tray,
             hide_tray_popover,
             open_external_url,

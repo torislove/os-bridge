@@ -44,6 +44,13 @@ pub struct PhysicalDiskInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct BitLockerInfo {
+    pub protection_on: bool,
+    pub status_label: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DiskLayoutReport {
     pub dry_run: bool,
     pub disk_name: String,
@@ -54,6 +61,7 @@ pub struct DiskLayoutReport {
     pub min_drive_gb: f64,
     pub max_shrinkable_gb: f64,
     pub recommended_linux_gb: f64,
+    pub bitlocker: BitLockerInfo,
     pub gates_passed: bool,
     pub gates: Vec<SafetyGate>,
     pub current_segments: Vec<PartitionSegment>,
@@ -166,6 +174,20 @@ pub fn inspect_disk_layout() -> Result<DiskLayoutReport, String> {
         "Check highlighted safety gates above before resizing partitions.".into()
     };
 
+    let bitlocker = if fw.bitlocker_active {
+        BitLockerInfo {
+            protection_on: true,
+            status_label: "BitLocker Active (Action Recommended)".into(),
+            detail: "Windows BitLocker encryption is ON. Save your 48-digit recovery key or click 'Pause BitLocker Safely' before shrinking C: or dual-booting Linux.".into(),
+        }
+    } else {
+        BitLockerInfo {
+            protection_on: false,
+            status_label: "BitLocker Off ✓".into(),
+            detail: "BitLocker is off (safe to free space & install Ryoku / Ubuntu alongside Windows cleanly).".into(),
+        }
+    };
+
     Ok(DiskLayoutReport {
         dry_run,
         disk_name: telemetry.disk_name,
@@ -176,12 +198,64 @@ pub fn inspect_disk_layout() -> Result<DiskLayoutReport, String> {
         min_drive_gb: telemetry.min_drive_gb,
         max_shrinkable_gb,
         recommended_linux_gb,
+        bitlocker,
         gates_passed,
         gates,
         current_segments,
         all_disks: telemetry.all_disks,
         summary,
     })
+}
+
+/// Reads BitLocker recovery key / protector summary on C: safely (or explains if BitLocker is Off).
+pub fn get_bitlocker_recovery_key() -> Result<String, String> {
+    if is_dry_run() {
+        return Ok("[Dry-Run] No blocking BitLocker recovery lock found on test drive.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = crate::cmd_exec::run_hidden_with_timeout(
+            "manage-bde",
+            &["-protectors", "-get", "C:"],
+            2500,
+        )?;
+        let txt = out.stdout.trim();
+        if txt.is_empty() {
+            return Ok("BitLocker is not enabled on C: (no recovery key needed).".into());
+        }
+        return Ok(txt.to_string());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok("BitLocker is Windows-only.".into())
+    }
+}
+
+/// Temporarily suspends BitLocker protection on C: for 1 reboot so resizing partitions or adding Linux never triggers a recovery key screen.
+pub fn suspend_bitlocker_once() -> Result<String, String> {
+    if is_dry_run() {
+        return Ok("[Dry-Run] Would run Suspend-BitLocker -MountPoint C: -RebootCount 1 cleanly.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = run_hidden_powershell(
+            "Suspend-BitLocker -MountPoint 'C:' -RebootCount 1 -ErrorAction Stop | Out-Null; 'OK'",
+            4000,
+        )?;
+        if out.success {
+            return Ok(
+                "Paused BitLocker safely for 1 reboot! You can now shrink C: and install Linux cleanly; BitLocker resumes automatically afterward.".into(),
+            );
+        }
+        return Err(format!(
+            "Could not pause BitLocker (check Admin access): {}",
+            out.stderr.trim()
+        ));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("BitLocker pause is only needed on Windows.".into())
+    }
 }
 
 /// Computes a non-destructive Before / After preview for reserving `free_space_gb` of unallocated space.

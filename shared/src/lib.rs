@@ -158,7 +158,7 @@ fn default_os_value() -> String {
 }
 
 fn default_timeout_value() -> i32 {
-    5
+    -1
 }
 
 fn default_switch_mode_value() -> String {
@@ -411,6 +411,7 @@ impl BridgeConfig {
             "fedora" => ("fedora", "Fedora Linux", "fedora"),
             "arch" => ("arch", "Arch Linux", "arch"),
             "cachyos" => ("cachyos", "CachyOS Linux", "arch"),
+            "ryoku" => ("ryoku", "Ryoku Linux", "ryoku"),
             "endeavouros" => ("endeavouros", "EndeavourOS", "arch"),
             "manjaro" => ("manjaro", "Manjaro Linux", "arch"),
             "garuda" => ("garuda", "Garuda Linux", "arch"),
@@ -419,7 +420,13 @@ impl BridgeConfig {
             "pop" | "pop_os" => ("pop_os", "Pop!_OS", "ubuntu"),
             "nobara" => ("nobara", "Nobara Linux", "fedora"),
             "bazzite" => ("bazzite", "Bazzite Linux", "fedora"),
+            "rocky" | "rockylinux" => ("rocky", "Rocky Linux", "fedora"),
+            "alma" | "almalinux" => ("alma", "AlmaLinux", "fedora"),
             "mint" | "linuxmint" => ("linuxmint", "Linux Mint", "ubuntu"),
+            "zorin" => ("zorin", "Zorin OS", "ubuntu"),
+            "elementary" => ("elementary", "elementary OS", "ubuntu"),
+            "steamos" => ("steamos", "SteamOS", "arch"),
+            "chimera" | "chimeraos" => ("chimeraos", "ChimeraOS", "arch"),
             "kali" => ("kali", "Kali Linux", "debian"),
             "gentoo" => ("gentoo", "Gentoo Linux", "linux"),
             "void" => ("void", "Void Linux", "linux"),

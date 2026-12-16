@@ -17,6 +17,9 @@ pub struct UsbDriveReport {
     pub created_by: Option<String>,
     pub uefi_bootable: bool,
     pub detected_payload: Option<String>,
+    pub detected_os_id: Option<String>,
+    pub detected_os_icon: String,
+    pub detected_os_family: String, // "windows" | "linux" | "multi" | "empty"
     pub ventoy_isos: Vec<String>,
     pub legacy_warning: Option<String>,
     pub os_bridge_bundled: bool,
@@ -165,6 +168,7 @@ pub fn inspect_usb_partition_group(
     let mut is_ventoy = false;
     let mut has_rufus_boot = false;
     let mut has_windows_sources = false;
+    let mut windows_version_label = String::new();
     let mut windows_label_hint = String::new();
     let mut linux_info: Option<String> = None;
     let mut has_ubuntu_casper = false;
@@ -218,6 +222,17 @@ pub fn inspect_usb_partition_group(
             || (root.join("sources").exists() && root.join("setup.exe").exists())
         {
             has_windows_sources = true;
+            // Read idwbinfo.txt if present to distinguish Windows 11 (co/ni/ge_release) vs Windows 10
+            if let Ok(idwb) = fs::read_to_string(root.join("sources").join("idwbinfo.txt")) {
+                let lc = idwb.to_ascii_lowercase();
+                if lc.contains("ge_release") {
+                    windows_version_label = "Windows 11 (24H2)".into();
+                } else if lc.contains("ni_release") || lc.contains("co_release") || lc.contains("zn_release") {
+                    windows_version_label = "Windows 11".into();
+                } else if lc.contains("vb_release") || lc.contains("fe_release") || lc.contains("rs") {
+                    windows_version_label = "Windows 10".into();
+                }
+            }
         }
 
         if linux_info.is_none() {
@@ -268,32 +283,47 @@ pub fn inspect_usb_partition_group(
         None
     };
 
-    let (detected_payload, guide_title, guide_steps, recommended_action) = if is_ventoy
-        || !ventoy_isos.is_empty()
-    {
+    let (
+        detected_payload,
+        detected_os_id,
+        detected_os_icon,
+        detected_os_family,
+        guide_title,
+        guide_steps,
+        recommended_action,
+    ) = if is_ventoy || !ventoy_isos.is_empty() {
         let payload = if ventoy_isos.is_empty() {
             "Ventoy Multi-ISO Bootable USB".into()
         } else {
-            format!("Ventoy Multi-ISO USB ({} ISO ready)", ventoy_isos.len())
+            format!("Ventoy Multi-ISO ({})", ventoy_isos.join(", "))
         };
+        let (first_id, first_icon, first_fam) = ventoy_isos
+            .first()
+            .map(|iso| classify_os_string(iso))
+            .unwrap_or(("linux", "linux", "multi"));
         (
             Some(payload),
+            Some(first_id.into()),
+            first_icon.into(),
+            first_fam.into(),
             format!("{disk_name} is a Ventoy Multi-ISO Pendrive"),
             vec![
                 format!("ISOs found on this USB: {}.", if ventoy_isos.is_empty() { "Copy any .iso onto it".into() } else { ventoy_isos.join(", ") }),
-                "Step 1: Click 'Bundle Auto-Attach' so Wi-Fi & Bluetooth sync right after installing Linux.".into(),
-                "Step 2: Click 'Auto-Partition Space' to safely shrink Windows C: for your new OS.".into(),
-                "Step 3: Click 'Boot Pendrive Next' and pick your ISO from the Ventoy menu.".into(),
+                "Step 1: Click 'Put OS-Bridge on This Pendrive' so Wi-Fi & Bluetooth sync right after installing Linux.".into(),
+                "Step 2: Click 'Make Free Space for Linux' to safely shrink C: for your new OS.".into(),
+                "Step 3: Click 'Boot Pendrive Next' and pick your ISO from Ventoy.".into(),
             ],
             "bundle_and_boot".into(),
         )
     } else if has_windows_sources {
-        let win_name = if windows_label_hint.to_ascii_uppercase().contains("CCCOMA")
+        let win_name = if !windows_version_label.is_empty() {
+            windows_version_label.clone()
+        } else if windows_label_hint.to_ascii_uppercase().contains("CCCOMA")
             || windows_label_hint.to_ascii_uppercase().contains("WIN11")
         {
-            "Windows 11 / 10 Setup Installer USB".to_string()
+            "Windows 11".to_string()
         } else {
-            "Windows Setup Installer USB".to_string()
+            "Windows 11 / 10".to_string()
         };
         let rufus_note = if has_rufus_boot {
             "Created with Rufus (Main NTFS Setup + RUFUS_BOOT EFI partition)."
@@ -302,44 +332,54 @@ pub fn inspect_usb_partition_group(
         };
         (
             Some(format!(
-                "{win_name}{}",
+                "{win_name} Setup Installer{}",
                 if has_rufus_boot { " • Rufus UEFI:NTFS" } else { "" }
             )),
-            format!("{disk_name} holds a Bootable Windows Setup Installer"),
+            Some("windows".into()),
+            "windows".into(),
+            "windows".into(),
+            format!("{disk_name} has {win_name} Installer"),
             vec![
                 format!("{rufus_note} Verified 64-bit UEFI Bootable ✓."),
-                "• Want to run Windows Setup or Repair Windows? Click 'Boot Pendrive Next' right below.".into(),
-                "• Want to install Ubuntu / CachyOS / Fedora alongside Windows instead? Click 'Flash Linux with Rufus' to pick a Linux ISO and overwrite this pendrive cleanly, then carve space with 'Auto-Partition'.".into(),
+                "• Already running Windows? To dual-boot Linux, download Ubuntu / CachyOS / Fedora onto this pendrive using Rufus, then click Boot Pendrive Next.".into(),
+                "• Want to repair or reinstall Windows instead? Click 'Boot Pendrive Next' below.".into(),
             ],
             "switch_to_linux_rufus".into(),
         )
     } else if let Some(ref linfo) = linux_info {
+        let (did, dicon, dfam) = classify_os_string(linfo);
         (
             Some(format!("{linfo} Live Installer USB")),
-            format!("{disk_name} is a Bootable {linfo} USB Installer"),
+            Some(did.into()),
+            dicon.into(),
+            dfam.into(),
+            format!("{disk_name} has {linfo} Installer"),
             vec![
                 "Verified 64-bit UEFI Linux Live USB ✓.".into(),
-                "Step 1: Click 'Bundle Auto-Attach' to save OS-Bridge's attach script & Wi-Fi/BT helper on the stick.".into(),
-                "Step 2: Click 'Auto-Partition Space' to carve 40–80 GB free space on your SSD safely.".into(),
-                "Step 3: Click 'Boot Pendrive Next' and select 'Install alongside Windows' when setup opens.".into(),
+                "Step 1: Click 'Put OS-Bridge on This Pendrive' to bundle attach-linux.sh & Wi-Fi/BT settings.".into(),
+                "Step 2: Use 'Make Free Space' to safely shrink Windows C: (60 GB recommended).".into(),
+                "Step 3: Click 'Boot Pendrive Next' and select 'Install alongside Windows Boot Manager'.".into(),
             ],
             "bundle_and_boot".into(),
         )
     } else if has_ubuntu_casper || has_arch_boot || has_fedora_pxe {
-        let distro = if has_ubuntu_casper {
-            "Ubuntu / Linux Mint Live USB"
+        let (distro, did, dicon) = if has_ubuntu_casper {
+            ("Ubuntu / Linux Mint Live USB", "ubuntu", "ubuntu")
         } else if has_arch_boot {
-            "CachyOS / Arch Linux Live USB"
+            ("CachyOS / Arch Linux Live USB", "arch", "arch")
         } else {
-            "Fedora Live USB"
+            ("Fedora Live USB", "fedora", "fedora")
         };
         (
             Some(distro.into()),
-            format!("{disk_name} is a Bootable {distro}"),
+            Some(did.into()),
+            dicon.into(),
+            "linux".into(),
+            format!("{disk_name} has {distro}"),
             vec![
                 "Verified UEFI Linux Installer ✓.".into(),
-                "Step 1: Click 'Bundle Auto-Attach' so OS-Bridge configures dual-boot & Wi-Fi/Bluetooth automatically.".into(),
-                "Step 2: Use 'Auto-Partition Space' to safely make room without losing Windows files.".into(),
+                "Step 1: Click 'Put OS-Bridge on This Pendrive' so Wi-Fi & Bluetooth copy cleanly.".into(),
+                "Step 2: Use 'Make Free Space' on your SSD safely.".into(),
                 "Step 3: Click 'Boot Pendrive Next' to launch the installer without pressing F12.".into(),
             ],
             "bundle_and_boot".into(),
@@ -347,6 +387,9 @@ pub fn inspect_usb_partition_group(
     } else if uefi_bootable {
         (
             Some("UEFI Bootable Installer USB".into()),
+            Some("linux".into()),
+            "linux".into(),
+            "linux".into(),
             format!("{disk_name} is UEFI Bootable & Ready"),
             vec![
                 "Contains a valid 64-bit UEFI bootloader (\\EFI\\BOOT\\BOOTX64.EFI).".into(),
@@ -357,11 +400,13 @@ pub fn inspect_usb_partition_group(
     } else {
         (
             None,
-            format!("{disk_name} is Normal USB Storage (Not Bootable Yet)"),
+            None,
+            "usb".into(),
+            "empty".into(),
+            format!("{disk_name} is Empty / Normal USB Storage"),
             vec![
-                "No OS installer or UEFI bootloader was found on this pendrive yet.".into(),
-                "Step 1: Choose Ubuntu, CachyOS, Fedora, or Windows in 'Pick OS & Open Rufus'.".into(),
-                "Step 2: Open Rufus with your ISO pre-loaded and flash this pendrive safely.".into(),
+                "No OS installer was found inside this pendrive yet.".into(),
+                "Pick Ubuntu, CachyOS, Fedora, or Windows in 'Flash Linux with Rufus' to make this pendrive bootable.".into(),
             ],
             "flash_linux".into(),
         )
@@ -388,6 +433,9 @@ pub fn inspect_usb_partition_group(
         created_by,
         uefi_bootable,
         detected_payload,
+        detected_os_id,
+        detected_os_icon,
+        detected_os_family,
         ventoy_isos,
         legacy_warning,
         os_bridge_bundled,
@@ -395,6 +443,35 @@ pub fn inspect_usb_partition_group(
         guide_steps,
         recommended_action,
         is_preview: false,
+    }
+}
+
+fn classify_os_string(raw: &str) -> (&'static str, &'static str, &'static str) {
+    let lc = raw.to_ascii_lowercase();
+    if lc.contains("win") {
+        ("windows", "windows", "windows")
+    } else if lc.contains("ryoku") {
+        ("ryoku", "ryoku", "linux")
+    } else if lc.contains("ubuntu") || lc.contains("pop") || lc.contains("zorin") || lc.contains("elementary") {
+        ("ubuntu", "ubuntu", "linux")
+    } else if lc.contains("mint") {
+        ("mint", "ubuntu", "linux")
+    } else if lc.contains("cachy") {
+        ("cachyos", "arch", "linux")
+    } else if lc.contains("arch") || lc.contains("endeavour") || lc.contains("steam") || lc.contains("chimera") {
+        ("arch", "arch", "linux")
+    } else if lc.contains("manjaro") {
+        ("manjaro", "manjaro", "linux")
+    } else if lc.contains("fedora") || lc.contains("nobara") || lc.contains("bazzite") || lc.contains("rocky") || lc.contains("alma") {
+        ("fedora", "fedora", "linux")
+    } else if lc.contains("debian") || lc.contains("kali") {
+        ("debian", "debian", "linux")
+    } else if lc.contains("suse") {
+        ("opensuse", "opensuse", "linux")
+    } else if lc.contains("nix") {
+        ("nixos", "nixos", "linux")
+    } else {
+        ("linux", "linux", "linux")
     }
 }
 
@@ -590,6 +667,8 @@ mod tests {
 
         assert!(rep.uefi_bootable);
         assert!(rep.legacy_warning.is_none());
+        assert_eq!(rep.detected_os_icon, "windows");
+        assert_eq!(rep.detected_os_family, "windows");
         assert!(rep.detected_payload.unwrap().contains("Windows 11"));
         assert!(rep.created_by.unwrap().contains("Rufus"));
         assert!(!rep.guide_steps.is_empty());
