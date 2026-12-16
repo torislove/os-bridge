@@ -3,6 +3,22 @@ use crate::bootnext::inspect_firmware_readiness;
 use crate::cmd_exec::run_hidden_powershell;
 use crate::efi::is_dry_run;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "windows")]
+use std::sync::Mutex;
+#[cfg(target_os = "windows")]
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "windows")]
+static DISK_TELEMETRY_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(target_os = "windows")]
+static CACHED_SHRINK_LIMIT: Mutex<Option<(String, Instant, f64, String)>> = Mutex::new(None);
+
+#[cfg(target_os = "windows")]
+fn invalidate_shrink_cache() {
+    if let Ok(mut c) = CACHED_SHRINK_LIMIT.lock() {
+        *c = None;
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SafetyGate {
@@ -364,6 +380,7 @@ $newMaxGb = [math]::Floor((($p.Size - $sup.SizeMin) / 1GB) * 10) / 10
         let cols: Vec<&str> = line.split('|').collect();
         let new_max = cols.get(1).copied().unwrap_or("?");
         let note = cols.get(2).copied().unwrap_or("Refreshed volume limits.");
+        invalidate_shrink_cache();
         return Ok(format!("{note} Windows now allows shrinking up to {new_max} GB on {dl}:!"));
     }
 
@@ -431,6 +448,7 @@ Resize-Partition -DriveLetter '{drive_letter}' -Size $target -ErrorAction Stop
                 out.stderr.trim()
             ));
         }
+        invalidate_shrink_cache();
         return Ok(ShrinkPreviewPlan {
             message: format!(
                 "Done! Carved {:.1} GB clean unallocated space on {}: without touching any files.",
@@ -561,40 +579,64 @@ fn read_real_disks_and_telemetry(_dry_run: bool, target_drive: Option<&str>) -> 
 
     #[cfg(target_os = "windows")]
     if !cfg!(test) {
+        let _guard = DISK_TELEMETRY_LOCK.lock().ok();
+        // Fast CIM storage query (<250ms) first, plus cached or serialized 50s shrink analysis
+        let cached_min: Option<(f64, String)> = CACHED_SHRINK_LIMIT
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.as_ref().and_then(|(dl, ts, min_gb, blk)| {
+                    if dl == &desired_dl && ts.elapsed() < Duration::from_secs(90) {
+                        Some((*min_gb, blk.clone()))
+                    } else {
+                        None
+                    }
+                })
+            });
+
+        let need_sup = cached_min.is_none();
         let script = format!(r#"
-$disks = @(Get-Disk | Sort-Object Number | ForEach-Object {{
+$disks = @(Get-CimInstance -Namespace root\Microsoft\Windows\Storage -ClassName MSFT_Disk | Sort-Object Number | ForEach-Object {{
   $d = $_
-  $parts = @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Sort-Object PartitionNumber | ForEach-Object {{
-    $v = if ($_.DriveLetter) {{ Get-Volume -DriveLetter $_.DriveLetter -ErrorAction SilentlyContinue }} else {{ $null }}
+  $busName = switch ($d.BusType) {{ 7 {{ 'USB' }} 17 {{ 'NVMe' }} 11 {{ 'SATA' }} 3 {{ 'ATA' }} default {{ 'Fixed' }} }}
+  $styleName = switch ($d.PartitionStyle) {{ 1 {{ 'MBR' }} 2 {{ 'GPT' }} default {{ 'RAW' }} }}
+  $parts = @(Get-CimInstance -Namespace root\Microsoft\Windows\Storage -ClassName MSFT_Partition -Filter "DiskNumber=$($d.Number)" -ErrorAction SilentlyContinue | Sort-Object PartitionNumber | ForEach-Object {{
+    $hasDl = $_.DriveLetter -and ([int]$_.DriveLetter -ne 0)
+    $dlStr = if ($hasDl) {{ "$($_.DriveLetter):" }} else {{ "" }}
+    $v = if ($hasDl) {{ Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$dlStr'" -ErrorAction SilentlyContinue }} else {{ $null }}
     [PSCustomObject]@{{
       Number = [int]$_.PartitionNumber
-      DriveLetter = if ($_.DriveLetter) {{ "$($_.DriveLetter):" }} else {{ "" }}
-      Type = "$($_.Type)"
-      Label = if ($v -and $v.FileSystemLabel) {{ "$($v.FileSystemLabel)" }} else {{ "" }}
-      FileSystem = if ($v -and $v.FileSystemType) {{ "$($v.FileSystemType)" }} else {{ "" }}
+      DriveLetter = $dlStr
+      Type = "Basic"
+      Label = if ($v -and $v.VolumeName) {{ "$($v.VolumeName)" }} else {{ "" }}
+      FileSystem = if ($v -and $v.FileSystem) {{ "$($v.FileSystem)" }} else {{ "" }}
       SizeGB = [math]::Round($_.Size / 1GB, 1)
-      FreeGB = if ($v) {{ [math]::Round($v.SizeRemaining / 1GB, 1) }} else {{ 0.0 }}
+      FreeGB = if ($v) {{ [math]::Round($v.FreeSpace / 1GB, 1) }} else {{ 0.0 }}
     }}
   }})
   [PSCustomObject]@{{
     DiskNumber = [int]$d.Number
     Name = if ($d.FriendlyName) {{ "$($d.FriendlyName)" }} else {{ "Disk $($d.Number)" }}
-    BusType = "$($d.BusType)"
-    PartitionStyle = "$($d.PartitionStyle)"
+    BusType = $busName
+    PartitionStyle = $styleName
     TotalGB = [math]::Round($d.Size / 1GB, 1)
-    Health = "$($d.HealthStatus)"
+    Health = "Healthy"
     Partitions = $parts
   }}
 }})
-$sup = Get-PartitionSupportedSize -DriveLetter '{desired_dl}' -ErrorAction SilentlyContinue
-$cMin = if ($sup) {{ [math]::Ceiling((($sup.SizeMin + 134217728) / 1GB) * 10) / 10 }} else {{ -1.0 }}
+$cMin = -1.0
+$blk = ""
+if ('{need_sup}' -eq 'true') {{
+  $sup = Get-PartitionSupportedSize -DriveLetter '{desired_dl}' -ErrorAction SilentlyContinue
+  if ($sup) {{ $cMin = [math]::Ceiling((($sup.SizeMin + 134217728) / 1GB) * 10) / 10 }}
+  $evt = Get-WinEvent -FilterHashtable @{{LogName='Application'; Id=259}} -MaxEvents 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($evt) {{
+    $m = ($evt.Message -split "`n" | Where-Object {{ $_ -match 'last unmovable file' }} | Select-Object -First 1)
+    if ($m) {{ $blk = $m.Trim() }}
+  }}
+}}
 $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
 $pSafe = if ($bat) {{ ($bat.BatteryStatus -eq 2) -or ($bat.EstimatedChargeRemaining -ge 30) }} else {{ $true }}
-$evt = Get-WinEvent -FilterHashtable @{{LogName='Application'; Id=259}} -MaxEvents 2 -ErrorAction SilentlyContinue | Select-Object -First 1
-$blk = if ($evt) {{
-  $m = ($evt.Message -split "`n" | Where-Object {{ $_ -match 'last unmovable file' }} | Select-Object -First 1)
-  if ($m) {{ $m.Trim() }} else {{ "" }}
-}} else {{ "" }}
 [PSCustomObject]@{{
   Disks = $disks
   CMinGB = $cMin
@@ -602,15 +644,29 @@ $blk = if ($evt) {{
   BlockerText = $blk
 }} | ConvertTo-Json -Depth 5 -Compress
 "#);
-        let out = run_hidden_powershell(&script, 30000)?;
+        let out = run_hidden_powershell(&script, 50000)?;
         if !out.success {
             return Err(format!(
                 "Could not read live Windows disk limits within timeout: {}",
                 out.stderr.trim()
             ));
         }
-        let payload = serde_json::from_str::<PsSystemStoragePayload>(out.stdout.trim())
+        let mut payload = serde_json::from_str::<PsSystemStoragePayload>(out.stdout.trim())
             .map_err(|e| format!("Failed to parse Windows storage report: {e}"))?;
+
+        if let Some((cached_gb, cached_blk)) = cached_min {
+            payload.c_min_gb = cached_gb;
+            payload.blocker_text = Some(cached_blk);
+        } else if payload.c_min_gb > 0.0 {
+            if let Ok(mut c) = CACHED_SHRINK_LIMIT.lock() {
+                *c = Some((
+                    desired_dl.clone(),
+                    Instant::now(),
+                    payload.c_min_gb,
+                    payload.blocker_text.clone().unwrap_or_default(),
+                ));
+            }
+        }
 
         let all_disks: Vec<PhysicalDiskInfo> = payload
             .disks

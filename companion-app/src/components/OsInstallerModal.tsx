@@ -98,28 +98,37 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
   };
 
   const loadAll = useCallback(async (driveOverride?: string) => {
-    try {
-      const [cat, usb, disk] = await Promise.all([
-        listDistroCatalog(),
-        inspectUsbDrives(),
-        inspectDiskLayout(driveOverride),
-      ]);
-      setCatalog(cat);
-      setUsbReport(usb);
-      setSelectedUsbId((prev) => {
-        if (prev && usb.drives.some((d) => d.id === prev)) return prev;
-        return usb.drives[0]?.id ?? null;
-      });
-      setDiskLayout(disk);
-      setTargetDrive(disk.resizable_drive);
-      setShrinkGb((prev) =>
-        prev >= 30 && prev <= disk.max_shrinkable_gb
-          ? prev
-          : Math.max(30, Math.min(Math.floor(disk.max_shrinkable_gb), Math.round(disk.recommended_linux_gb)))
-      );
-    } catch (err) {
-      setStatusNotice({ kind: "error", text: String(err) });
-    }
+    void listDistroCatalog()
+      .then(setCatalog)
+      .catch((err) => setStatusNotice({ kind: "error", text: String(err) }));
+
+    void inspectUsbDrives()
+      .then((usb) => {
+        setUsbReport(usb);
+        setSelectedUsbId((prev) => {
+          if (prev && usb.drives.some((d) => d.id === prev)) return prev;
+          return usb.drives[0]?.id ?? null;
+        });
+      })
+      .catch((err) => setStatusNotice({ kind: "error", text: String(err) }));
+
+    void inspectDiskLayout(driveOverride)
+      .then((disk) => {
+        setDiskLayout(disk);
+        setTargetDrive(disk.resizable_drive);
+        setShrinkGb((prev) =>
+          prev >= 30 && prev <= disk.max_shrinkable_gb
+            ? prev
+            : Math.max(
+                30,
+                Math.min(
+                  Math.floor(disk.max_shrinkable_gb),
+                  Math.round(disk.recommended_linux_gb)
+                )
+              )
+        );
+      })
+      .catch((err) => setStatusNotice({ kind: "error", text: String(err) }));
   }, []);
 
   useEffect(() => {
