@@ -1,0 +1,22 @@
+# Build outputs
+/target/
+/companion-app/src-tauri/target/
+/companion-app/node_modules/
+/companion-app/dist/
+
+# Virtual test disks & ISOs
+*.iso
+*.img
+*.vfd
+*.qcow2
+*.raw
+*.efi.tmp
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.log
+*.swp
+.env
+.env.local

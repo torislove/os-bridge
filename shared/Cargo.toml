@@ -1,0 +1,14 @@
+[package]
+name = "os-bridge-shared"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Shared no_std configuration schema (bridge.json) for OS-Bridge UEFI switcher and companion app"
+
+[features]
+default = []
+std = ["serde/std", "serde_json/std"]
+
+[dependencies]
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }

@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "shared",
+    "uefi-bridge",
+]
+exclude = [
+    "companion-app/src-tauri",
+]
+default-members = [
+    "uefi-bridge",
+]

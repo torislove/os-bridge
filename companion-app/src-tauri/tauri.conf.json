@@ -1,0 +1,54 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OS-Bridge",
+  "version": "0.3.0",
+  "identifier": "dev.osbridge.companion",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "OS-Bridge",
+        "width": 700,
+        "height": 580,
+        "minWidth": 620,
+        "minHeight": 500,
+        "resizable": true,
+        "center": true,
+        "decorations": false,
+        "backgroundColor": "#090D16"
+      },
+      {
+        "label": "tray-popover",
+        "title": "OS-Bridge Quick Switch",
+        "url": "index.html?view=tray",
+        "width": 360,
+        "height": 460,
+        "resizable": false,
+        "decorations": false,
+        "skipTaskbar": true,
+        "alwaysOnTop": true,
+        "visible": false,
+        "backgroundColor": "#090D16"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}

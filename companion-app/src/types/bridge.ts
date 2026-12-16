@@ -1,0 +1,224 @@
+export type SwitchMode = "hibernate" | "reboot";
+
+export interface ThemeConfig {
+  background_hex: string;
+  accent_hex: string;
+  scale: number;
+}
+
+export interface OsEntry {
+  id: string;
+  name: string;
+  efi_path: string;
+  icon: string;
+  os_family?: string;
+  swap_uuid?: string | null;
+  uefi_boot_id?: string | null;
+}
+
+export interface PendingUpdateState {
+  version: string;
+  sha256: string;
+  source: string;
+  boot_attempts: number;
+}
+
+export interface BridgeConfig {
+  schema_version?: number;
+  default_os: string;
+  next_boot: string | null;
+  timeout_seconds: number;
+  silent_boot: boolean;
+  default_switch_mode: SwitchMode;
+  boot_next_enabled: boolean;
+  auto_heal_enabled: boolean;
+  wifi_sync_enabled: boolean;
+  deactivated?: boolean;
+  dismissed_notices?: string[];
+  hibernated_os: string[];
+  pending_update?: PendingUpdateState | null;
+  quarantined_entries?: OsEntry[];
+  theme: ThemeConfig;
+  entries: OsEntry[];
+}
+
+export interface AppStateSnapshot {
+  config: BridgeConfig;
+  config_path: string;
+  dry_run: boolean;
+  current_os: string;
+  default_target_os: string;
+}
+
+export interface SwitchResult {
+  success: boolean;
+  dry_run: boolean;
+  mode: string;
+  target_os: string;
+  current_os: string;
+  rtc_wake_armed: boolean;
+  actions_taken: string[];
+  message: string;
+}
+
+export type GuardStatus = "ok" | "warning" | "action_needed" | "not_applicable";
+
+export interface GuardItem {
+  id: string;
+  title: string;
+  description: string;
+  status: GuardStatus;
+  details: string;
+  technical_details: string;
+  can_fix: boolean;
+  fix_label: string;
+}
+
+export interface GuardsReport {
+  dry_run: boolean;
+  host_os: string;
+  guards: GuardItem[];
+}
+
+export interface GuardActionResult {
+  success: boolean;
+  dry_run: boolean;
+  guard_id: string;
+  message: string;
+}
+
+export interface BluetoothDeviceKey {
+  name: string;
+  mac: string;
+  adapter_mac: string;
+  device_type: string;
+  key_type: string;
+  present_on_windows: boolean;
+  present_on_linux: boolean;
+  synced: boolean;
+}
+
+export interface BluetoothSyncReport {
+  dry_run: boolean;
+  bundle_path: string;
+  synced_count: number;
+  total_count: number;
+  devices: BluetoothDeviceKey[];
+  summary: string;
+}
+
+export interface WifiProfile {
+  ssid: string;
+  security: string;
+  present_on_windows: boolean;
+  present_on_linux: boolean;
+  synced: boolean;
+}
+
+export interface WifiSyncReport {
+  enabled: boolean;
+  dry_run: boolean;
+  bundle_path: string;
+  profiles: WifiProfile[];
+  summary: string;
+}
+
+export interface EfiSetupStatus {
+  dry_run: boolean;
+  deactivated: boolean;
+  esp_detected: boolean;
+  esp_location: string;
+  bridge_installed: boolean;
+  backup_exists: boolean;
+  backup_path: string;
+  readiness_score: number;
+  readiness_label: string;
+  issues_count: number;
+  summary: string;
+}
+
+export interface FirmwareReadiness {
+  is_uefi_boot: boolean;
+  secure_boot_enabled: boolean;
+  uefi_ca_2023_ready: boolean;
+  bitlocker_active: boolean;
+  boot_next_supported: boolean;
+  summary: string;
+}
+
+export interface PeripheralCheck {
+  id: string;
+  name: string;
+  category: string;
+  status: "ready" | "attention";
+  summary: string;
+  detail: string;
+}
+
+export interface PeripheralsReport {
+  dry_run: boolean;
+  check_duration_ms: number;
+  all_ready: boolean;
+  items: PeripheralCheck[];
+}
+
+export interface ActionNotice {
+  id: string;
+  severity: "fix" | "info";
+  message: string;
+  action_label?: string | null;
+}
+
+export interface SwitcherOverview {
+  config: BridgeConfig;
+  dry_run: boolean;
+  current_os: string;
+  current_os_name: string;
+  default_target_os: string;
+  can_hibernate_now: boolean;
+  hibernate_reason: string;
+  recommended_mode: SwitchMode;
+  action_notices: ActionNotice[];
+  guards: GuardItem[];
+  efi_status: EfiSetupStatus;
+  firmware: FirmwareReadiness;
+  peripherals: PeripheralsReport;
+}
+
+export interface UpdateCheckReport {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  source: string;
+  usb_bundle_path?: string | null;
+  release_notes: string;
+  sha256?: string | null;
+  pending_rollback_ready: boolean;
+  backup_exists: boolean;
+  dry_run: boolean;
+  message: string;
+}
+
+export interface RemovableUsbDrive {
+  id: string;
+  label: string;
+  size_gb: number;
+}
+
+export interface OsManagerState {
+  dry_run: boolean;
+  current_os: string;
+  active_entries: OsEntry[];
+  quarantined_entries: OsEntry[];
+  removable_usb_drives: RemovableUsbDrive[];
+  bitlocker_active: boolean;
+  free_disk_hint: string;
+}
+
+export interface UsbInstallerPlan {
+  distro_id: string;
+  target_usb: string;
+  safe_checks_passed: boolean;
+  steps: string[];
+  message: string;
+}
