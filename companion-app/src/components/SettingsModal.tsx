@@ -407,6 +407,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <label
+                htmlFor="s-always-ask"
+                className="flex cursor-pointer items-center justify-between rounded-2xl border border-white/[0.08] bg-white/[0.03] px-4 py-3"
+              >
+                <div>
+                  <div className="text-xs font-medium text-white">
+                    Always Ask at Startup (No Forced Default OS)
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Removes the &quot;Default&quot; OS badge &amp; timer so you calmly pick Windows or Linux every startup
+                  </div>
+                </div>
+                <input
+                  id="s-always-ask"
+                  name="alwaysAsk"
+                  type="checkbox"
+                  checked={draft.always_ask ?? true}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      always_ask: e.target.checked,
+                      timeout_seconds: e.target.checked ? -1 : draft.timeout_seconds,
+                    })
+                  }
+                  className="h-4 w-4 accent-emerald-400"
+                />
+              </label>
+
+              <label
                 htmlFor="s-silent-boot"
                 className="flex cursor-pointer items-center justify-between rounded-2xl border border-white/[0.08] bg-white/[0.03] px-4 py-3"
               >

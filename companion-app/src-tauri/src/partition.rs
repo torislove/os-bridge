@@ -56,6 +56,7 @@ pub struct DiskLayoutReport {
     pub disk_name: String,
     pub total_gb: f64,
     pub resizable_drive: String,
+    pub resizable_volumes: Vec<String>,
     pub current_drive_gb: f64,
     pub free_gb: f64,
     pub min_drive_gb: f64,
@@ -82,10 +83,10 @@ pub struct ShrinkPreviewPlan {
     pub message: String,
 }
 
-/// Inspects ALL real physical disks and evaluates the 7 Safety Preflight Gates cleanly using structured JSON.
-pub fn inspect_disk_layout() -> Result<DiskLayoutReport, String> {
+/// Inspects ALL real physical disks and evaluates the 7 Safety Preflight Gates cleanly for any target SSD/HDD volume.
+pub fn inspect_disk_layout(target_drive: Option<&str>) -> Result<DiskLayoutReport, String> {
     let dry_run = is_dry_run();
-    let telemetry = read_real_disks_and_telemetry(dry_run);
+    let telemetry = read_real_disks_and_telemetry(dry_run, target_drive);
     let fw = inspect_firmware_readiness();
 
     let min_windows_keep = (telemetry.current_drive_gb * 0.20).max(25.0);
@@ -188,11 +189,27 @@ pub fn inspect_disk_layout() -> Result<DiskLayoutReport, String> {
         }
     };
 
+    let mut resizable_volumes: Vec<String> = Vec::new();
+    for d in &telemetry.all_disks {
+        if d.bus_type.eq_ignore_ascii_case("USB") {
+            continue;
+        }
+        for p in &d.partitions {
+            if !p.drive_letter.is_empty() && p.size_gb >= 40.0 {
+                resizable_volumes.push(p.drive_letter.clone());
+            }
+        }
+    }
+    if resizable_volumes.is_empty() {
+        resizable_volumes.push(telemetry.resizable_drive.clone());
+    }
+
     Ok(DiskLayoutReport {
         dry_run,
         disk_name: telemetry.disk_name,
         total_gb: telemetry.total_gb,
         resizable_drive: telemetry.resizable_drive,
+        resizable_volumes,
         current_drive_gb: telemetry.current_drive_gb,
         free_gb: telemetry.free_gb,
         min_drive_gb: telemetry.min_drive_gb,
@@ -258,9 +275,12 @@ pub fn suspend_bitlocker_once() -> Result<String, String> {
     }
 }
 
-/// Computes a non-destructive Before / After preview for reserving `free_space_gb` of unallocated space.
-pub fn preview_shrink_plan(free_space_gb: f64) -> Result<ShrinkPreviewPlan, String> {
-    let layout = inspect_disk_layout()?;
+/// Computes a non-destructive Before / After preview for reserving `free_space_gb` on any selected fixed SSD/HDD volume.
+pub fn preview_shrink_plan(
+    target_drive: Option<&str>,
+    free_space_gb: f64,
+) -> Result<ShrinkPreviewPlan, String> {
+    let layout = inspect_disk_layout(target_drive)?;
     validate_shrink_amount(&layout, free_space_gb)?;
 
     let windows_after_gb = ((layout.current_drive_gb - free_space_gb) * 10.0).round() / 10.0;
@@ -283,13 +303,17 @@ pub fn preview_shrink_plan(free_space_gb: f64) -> Result<ShrinkPreviewPlan, Stri
     })
 }
 
-/// Safely executes partition resize (strictly requires typed confirmation AND all 7 safety gates).
-pub fn execute_safe_shrink(free_space_gb: f64, confirm_phrase: &str) -> Result<ShrinkPreviewPlan, String> {
+/// Safely executes partition resize on the selected fixed SSD/HDD drive letter (strictly requires typed confirmation AND all 7 safety gates).
+pub fn execute_safe_shrink(
+    target_drive: Option<&str>,
+    free_space_gb: f64,
+    confirm_phrase: &str,
+) -> Result<ShrinkPreviewPlan, String> {
     if !confirm_phrase.trim().eq_ignore_ascii_case("SHRINK SAFELY") {
         return Err("Type 'SHRINK SAFELY' to confirm non-destructive disk resize.".into());
     }
 
-    let plan = preview_shrink_plan(free_space_gb)?;
+    let plan = preview_shrink_plan(target_drive, free_space_gb)?;
     if !plan.can_apply {
         return Err("Safety block: Resolve failing preflight gates before resizing partitions.".into());
     }
@@ -297,7 +321,8 @@ pub fn execute_safe_shrink(free_space_gb: f64, confirm_phrase: &str) -> Result<S
     if is_dry_run() {
         return Ok(ShrinkPreviewPlan {
             message: format!(
-                "[Dry-Run Simulation] All 7 safety gates passed! Would resize primary OS volume safely to leave {:.1} GB clean unallocated space for Linux.",
+                "[Dry-Run Simulation] All 7 safety gates passed! Would resize {} safely to leave {:.1} GB clean unallocated space for Linux.",
+                target_drive.unwrap_or("C:"),
                 free_space_gb
             ),
             ..plan
@@ -306,7 +331,7 @@ pub fn execute_safe_shrink(free_space_gb: f64, confirm_phrase: &str) -> Result<S
 
     #[cfg(target_os = "windows")]
     {
-        let drive_letter = inspect_disk_layout()?
+        let drive_letter = inspect_disk_layout(target_drive)?
             .resizable_drive
             .trim_end_matches(':')
             .to_string();
@@ -442,45 +467,50 @@ struct PsSystemStoragePayload {
     power_safe: bool,
 }
 
-fn read_real_disks_and_telemetry(_dry_run: bool) -> DiskTelemetry {
+fn read_real_disks_and_telemetry(_dry_run: bool, target_drive: Option<&str>) -> DiskTelemetry {
+    let desired_dl = target_drive
+        .map(|s| s.trim().trim_end_matches('\\').trim_end_matches(':').to_ascii_uppercase())
+        .filter(|s| s.len() == 1 && s.chars().all(|c| c.is_ascii_alphabetic()))
+        .unwrap_or_else(|| "C".to_string());
+
     #[cfg(target_os = "windows")]
     if !cfg!(test) {
-        let script = r#"
-$disks = @(Get-Disk | Sort-Object Number | ForEach-Object {
+        let script = format!(r#"
+$disks = @(Get-Disk | Sort-Object Number | ForEach-Object {{
   $d = $_
-  $parts = @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Sort-Object PartitionNumber | ForEach-Object {
-    $v = if ($_.DriveLetter) { Get-Volume -DriveLetter $_.DriveLetter -ErrorAction SilentlyContinue } else { $null }
-    [PSCustomObject]@{
+  $parts = @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Sort-Object PartitionNumber | ForEach-Object {{
+    $v = if ($_.DriveLetter) {{ Get-Volume -DriveLetter $_.DriveLetter -ErrorAction SilentlyContinue }} else {{ $null }}
+    [PSCustomObject]@{{
       Number = [int]$_.PartitionNumber
-      DriveLetter = if ($_.DriveLetter) { "$($_.DriveLetter):" } else { "" }
+      DriveLetter = if ($_.DriveLetter) {{ "$($_.DriveLetter):" }} else {{ "" }}
       Type = "$($_.Type)"
-      Label = if ($v -and $v.FileSystemLabel) { "$($v.FileSystemLabel)" } else { "" }
-      FileSystem = if ($v -and $v.FileSystemType) { "$($v.FileSystemType)" } else { "" }
+      Label = if ($v -and $v.FileSystemLabel) {{ "$($v.FileSystemLabel)" }} else {{ "" }}
+      FileSystem = if ($v -and $v.FileSystemType) {{ "$($v.FileSystemType)" }} else {{ "" }}
       SizeGB = [math]::Round($_.Size / 1GB, 1)
-      FreeGB = if ($v) { [math]::Round($v.SizeRemaining / 1GB, 1) } else { 0.0 }
-    }
-  })
-  [PSCustomObject]@{
+      FreeGB = if ($v) {{ [math]::Round($v.SizeRemaining / 1GB, 1) }} else {{ 0.0 }}
+    }}
+  }})
+  [PSCustomObject]@{{
     DiskNumber = [int]$d.Number
-    Name = if ($d.FriendlyName) { "$($d.FriendlyName)" } else { "Disk $($d.Number)" }
+    Name = if ($d.FriendlyName) {{ "$($d.FriendlyName)" }} else {{ "Disk $($d.Number)" }}
     BusType = "$($d.BusType)"
     PartitionStyle = "$($d.PartitionStyle)"
     TotalGB = [math]::Round($d.Size / 1GB, 1)
     Health = "$($d.HealthStatus)"
     Partitions = $parts
-  }
-})
-$sup = Get-PartitionSupportedSize -DriveLetter C -ErrorAction SilentlyContinue
-$cMin = if ($sup) { [math]::Round($sup.SizeMin / 1GB, 1) } else { 0.0 }
+  }}
+}})
+$sup = Get-PartitionSupportedSize -DriveLetter '{desired_dl}' -ErrorAction SilentlyContinue
+$cMin = if ($sup) {{ [math]::Round($sup.SizeMin / 1GB, 1) }} else {{ 0.0 }}
 $bat = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
-$pSafe = if ($bat) { ($bat.BatteryStatus -eq 2) -or ($bat.EstimatedChargeRemaining -ge 30) } else { $true }
-[PSCustomObject]@{
+$pSafe = if ($bat) {{ ($bat.BatteryStatus -eq 2) -or ($bat.EstimatedChargeRemaining -ge 30) }} else {{ $true }}
+[PSCustomObject]@{{
   Disks = $disks
   CMinGB = $cMin
   PowerSafe = [bool]$pSafe
-} | ConvertTo-Json -Depth 5 -Compress
-"#;
-        if let Ok(out) = run_hidden_powershell(script, 3500) {
+}} | ConvertTo-Json -Depth 5 -Compress
+"#);
+        if let Ok(out) = run_hidden_powershell(&script, 8000) {
             if out.success {
                 if let Ok(payload) = serde_json::from_str::<PsSystemStoragePayload>(out.stdout.trim()) {
                     let all_disks: Vec<PhysicalDiskInfo> = payload
@@ -509,13 +539,15 @@ $pSafe = if ($bat) { ($bat.BatteryStatus -eq 2) -or ($bat.EstimatedChargeRemaini
                         })
                         .collect();
 
-                    // Find the disk containing C: (or first non-USB disk)
+                    let desired_colon = format!("{desired_dl}:");
+                    // Find the disk containing the selected target drive (e.g. C: or D:)
                     let sys_disk = all_disks
                         .iter()
                         .find(|d| {
-                            d.partitions
-                                .iter()
-                                .any(|p| p.drive_letter.eq_ignore_ascii_case("C:"))
+                            !d.bus_type.eq_ignore_ascii_case("USB")
+                                && d.partitions
+                                    .iter()
+                                    .any(|p| p.drive_letter.eq_ignore_ascii_case(&desired_colon))
                         })
                         .or_else(|| {
                             all_disks
@@ -528,7 +560,7 @@ $pSafe = if ($bat) { ($bat.BatteryStatus -eq 2) -or ($bat.EstimatedChargeRemaini
                         let c_part = sd
                             .partitions
                             .iter()
-                            .find(|p| p.drive_letter.eq_ignore_ascii_case("C:"))
+                            .find(|p| p.drive_letter.eq_ignore_ascii_case(&desired_colon))
                             .or_else(|| {
                                 sd.partitions.iter().max_by(|a, b| {
                                     a.size_gb
@@ -611,19 +643,19 @@ mod tests {
     #[test]
     fn shrink_requires_confirmation_and_respects_bounds() {
         std::env::set_var("OS_BRIDGE_DRY_RUN", "1");
-        let layout = inspect_disk_layout().expect("layout");
+        let layout = inspect_disk_layout(None).expect("layout");
         assert!(layout.gates_passed);
         assert!(layout.max_shrinkable_gb >= 60.0);
         assert!(!layout.all_disks.is_empty());
 
-        assert!(preview_shrink_plan(15.0).is_err());
-        assert!(preview_shrink_plan(999.0).is_err());
+        assert!(preview_shrink_plan(None, 15.0).is_err());
+        assert!(preview_shrink_plan(None, 999.0).is_err());
 
-        let preview = preview_shrink_plan(60.0).expect("preview");
+        let preview = preview_shrink_plan(None, 60.0).expect("preview");
         assert!(preview.after_segments.iter().any(|s| s.kind == "free_new"));
 
-        assert!(execute_safe_shrink(60.0, "wrong").is_err());
-        let ok = execute_safe_shrink(60.0, "SHRINK SAFELY").expect("dry run shrink");
+        assert!(execute_safe_shrink(None, 60.0, "wrong").is_err());
+        let ok = execute_safe_shrink(None, 60.0, "SHRINK SAFELY").expect("dry run shrink");
         assert!(ok.message.contains("Dry-Run Simulation"));
     }
 }

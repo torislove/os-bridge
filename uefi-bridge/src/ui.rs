@@ -264,7 +264,9 @@ pub fn render_ui(
 
             let is_selected = idx == selected;
             let is_hibernated = config.is_hibernated(&item.entry.id);
-            let is_default = item.entry.id.eq_ignore_ascii_case(&config.default_os);
+            let is_default = !config.always_ask
+                && config.timeout_seconds >= 0
+                && item.entry.id.eq_ignore_ascii_case(&config.default_os);
 
             let card_fill = if is_selected {
                 surface_selected
@@ -383,10 +385,10 @@ pub fn render_ui(
     }
 
     let timer_label = match (entries.get(selected), countdown) {
-        (Some(sel), Some(secs)) if secs >= 0 => {
+        (Some(sel), Some(secs)) if secs >= 0 && !config.always_ask => {
             format!("Booting {} in {}s...", sel.entry.name, secs)
         }
-        (Some(sel), _) => format!("Ready: {} — Click or Press ENTER to Boot", sel.entry.name),
+        (Some(sel), _) => format!("Ready: {} — Choose Any OS & Press ENTER (Always Ask)", sel.entry.name),
         (None, _) => format!("Press ESC to enter UEFI/BIOS Setup"),
     };
 

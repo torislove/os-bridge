@@ -22,10 +22,22 @@ pub struct DistroCatalogItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ExistingIsoInfo {
+    pub path: String,
+    pub filename: String,
+    pub size_gb: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct IsoProgressEvent {
     pub distro_id: String,
     pub filename: String,
-    pub downloaded_mb: f64,
+    pub downloaded_gb: f64,
+    pub pending_gb: f64,
+    pub total_gb: f64,
+    pub percent: f64,
+    pub speed_mb_s: f64,
+    pub eta_label: String,
     pub status: String, // "resolving" | "downloading" | "done" | "error" | "cancelled"
     pub file_path: Option<String>,
     pub message: String,
@@ -34,6 +46,7 @@ pub struct IsoProgressEvent {
 #[derive(Debug, Deserialize)]
 struct GithubAsset {
     name: String,
+    size: u64,
     browser_download_url: String,
 }
 
@@ -54,7 +67,7 @@ pub fn list_distro_catalog() -> Vec<DistroCatalogItem> {
             official_page: "https://ryoku.dev".into(),
             direct_iso_url: "api:github:Ryoku-dev/Ryoku-on-NixOS".into(),
             recommended_filename: "ryoku-linux-x86_64.iso".into(),
-            size_hint: "~2.8 GB ISO".into(),
+            size_hint: "~1.9 GB ISO".into(),
         },
         DistroCatalogItem {
             id: "ubuntu".into(),
@@ -180,16 +193,26 @@ pub fn iso_download_dir() -> PathBuf {
     std::env::temp_dir().join("OSBridge-ISOs")
 }
 
-/// Checks if a matching `.iso` file is already downloaded in Downloads\OSBridge-ISOs or Downloads.
-pub fn find_existing_downloaded_iso(distro_id: &str) -> Option<String> {
+/// Checks if a matching `.iso` file is already downloaded in Downloads\OSBridge-ISOs and returns exact size in GB.
+pub fn find_existing_downloaded_iso(distro_id: &str) -> Option<ExistingIsoInfo> {
     let dir = iso_download_dir();
     if let Ok(entries) = fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()).map(|e| e.eq_ignore_ascii_case("iso")).unwrap_or(false) {
-                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-                if name.contains(&distro_id.to_ascii_lowercase()) {
-                    return Some(p.display().to_string());
+            if p.extension()
+                .and_then(|s| s.to_str())
+                .map(|e| e.eq_ignore_ascii_case("iso"))
+                .unwrap_or(false)
+            {
+                let filename = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                if filename.to_ascii_lowercase().contains(&distro_id.to_ascii_lowercase()) {
+                    let bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    let size_gb = ((bytes as f64) / (1024.0 * 1024.0 * 1024.0) * 100.0).round() / 100.0;
+                    return Some(ExistingIsoInfo {
+                        path: p.display().to_string(),
+                        filename,
+                        size_gb,
+                    });
                 }
             }
         }
@@ -201,7 +224,8 @@ pub fn cancel_iso_download() {
     CANCEL_DOWNLOAD.store(true, Ordering::SeqCst);
 }
 
-/// Downloads an ISO safely into `Downloads\OSBridge-ISOs\` while streaming progress events to the UI.
+/// Downloads an ISO safely into `Downloads\OSBridge-ISOs\` while streaming strict GB, Pending GB,
+/// % progress, MB/s speed, and ETA updates to the UI.
 pub fn download_distro_iso(
     app: Option<&tauri::AppHandle>,
     distro_id: &str,
@@ -229,19 +253,9 @@ pub fn download_distro_iso(
         .filter(|s| !s.is_empty())
         .unwrap_or(&item.direct_iso_url);
 
-    let emit_progress = |status: &str, downloaded_mb: f64, filename: &str, path: Option<String>, msg: &str| {
+    let emit_progress = |ev: IsoProgressEvent| {
         if let Some(a) = app {
-            let _ = a.emit(
-                "iso-download-progress",
-                IsoProgressEvent {
-                    distro_id: item.id.clone(),
-                    filename: filename.to_string(),
-                    downloaded_mb,
-                    status: status.to_string(),
-                    file_path: path,
-                    message: msg.to_string(),
-                },
-            );
+            let _ = a.emit("iso-download-progress", ev);
         }
     };
 
@@ -252,31 +266,47 @@ pub fn download_distro_iso(
         ));
     }
 
-    emit_progress(
-        "resolving",
-        0.0,
-        &item.recommended_filename,
-        None,
-        &format!("Finding latest official {} ISO download...", item.name),
-    );
+    emit_progress(IsoProgressEvent {
+        distro_id: item.id.clone(),
+        filename: item.recommended_filename.clone(),
+        downloaded_gb: 0.0,
+        pending_gb: 0.0,
+        total_gb: 0.0,
+        percent: 0.0,
+        speed_mb_s: 0.0,
+        eta_label: "Calculating...".into(),
+        status: "resolving".into(),
+        file_path: None,
+        message: format!("Checking exact size & link for {}...", item.name),
+    });
 
-    let resolved_url = resolve_iso_url(raw_source)?;
+    let (resolved_url, mut total_bytes) = resolve_iso_url_and_size(raw_source)?;
     if !resolved_url.starts_with("https://") {
         return Err("Only HTTPS ISO download links are allowed for safety.".into());
     }
 
     if !resolved_url.to_ascii_lowercase().contains(".iso") {
-        // Portal URL (e.g. Microsoft Windows 11 / Debian) — open browser cleanly if not a direct .iso file
-        emit_progress(
-            "done",
-            0.0,
-            &item.recommended_filename,
-            None,
-            &format!("Opened official download page for {} ({resolved_url}). Pick your saved .iso file once downloaded.", item.name),
-        );
+        emit_progress(IsoProgressEvent {
+            distro_id: item.id.clone(),
+            filename: item.recommended_filename.clone(),
+            downloaded_gb: 0.0,
+            pending_gb: 0.0,
+            total_gb: 0.0,
+            percent: 100.0,
+            speed_mb_s: 0.0,
+            eta_label: "Browser".into(),
+            status: "done".into(),
+            file_path: None,
+            message: format!("Opened official download page for {} ({resolved_url}).", item.name),
+        });
         return Ok(format!("OPEN_URL:{resolved_url}"));
     }
 
+    if total_bytes == 0 {
+        total_bytes = probe_content_length_bytes(&resolved_url);
+    }
+
+    let total_gb = round2(bytes_to_gb(total_bytes));
     let filename = resolved_url
         .rsplit('/')
         .next()
@@ -287,16 +317,28 @@ pub fn download_distro_iso(
     let dir = iso_download_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
     let final_path = dir.join(&filename);
-    if final_path.exists() && fs::metadata(&final_path).map(|m| m.len() > 1024 * 1024).unwrap_or(false) {
-        let p = final_path.display().to_string();
-        emit_progress(
-            "done",
-            (fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0) as f64) / (1024.0 * 1024.0),
-            &filename,
-            Some(p.clone()),
-            &format!("{} ISO already downloaded and ready!", item.name),
-        );
-        return Ok(p);
+
+    if final_path.exists() {
+        let existing_bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        let size_matches = total_bytes == 0 || existing_bytes >= total_bytes;
+        if existing_bytes > 50 * 1024 * 1024 && size_matches {
+            let p = final_path.display().to_string();
+            let gb = round2(bytes_to_gb(existing_bytes));
+            emit_progress(IsoProgressEvent {
+                distro_id: item.id.clone(),
+                filename: filename.clone(),
+                downloaded_gb: gb,
+                pending_gb: 0.0,
+                total_gb: gb,
+                percent: 100.0,
+                speed_mb_s: 0.0,
+                eta_label: "Complete".into(),
+                status: "done".into(),
+                file_path: Some(p.clone()),
+                message: format!("{} ({:.2} GB) is already downloaded & ready to flash!", item.name, gb),
+            });
+            return Ok(p);
+        }
     }
 
     let part_path = dir.join(format!("{filename}.part"));
@@ -321,42 +363,97 @@ pub fn download_distro_iso(
         .spawn()
         .map_err(|e| format!("Failed to start curl download for {}: {e}", item.name))?;
 
+    let started = std::time::Instant::now();
     let status = loop {
         if CANCEL_DOWNLOAD.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
             let _ = fs::remove_file(&part_path);
-            emit_progress("cancelled", 0.0, &filename, None, "Download cancelled.");
+            emit_progress(IsoProgressEvent {
+                distro_id: item.id.clone(),
+                filename: filename.clone(),
+                downloaded_gb: 0.0,
+                pending_gb: total_gb,
+                total_gb,
+                percent: 0.0,
+                speed_mb_s: 0.0,
+                eta_label: "Cancelled".into(),
+                status: "cancelled".into(),
+                file_path: None,
+                message: "Download cancelled.".into(),
+            });
             return Err("ISO download cancelled.".into());
         }
 
-        let mb = fs::metadata(&part_path)
-            .map(|m| m.len() as f64 / (1024.0 * 1024.0))
-            .unwrap_or(0.0);
-        emit_progress(
-            "downloading",
-            (mb * 10.0).round() / 10.0,
-            &filename,
-            None,
-            &format!("Downloading {}... {:.1} MB saved", item.name, mb),
-        );
+        let cur_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let elapsed_secs = started.elapsed().as_secs_f64().max(0.2);
+        let speed_bytes_s = cur_bytes as f64 / elapsed_secs;
+        let speed_mb_s = round2(speed_bytes_s / (1024.0 * 1024.0));
+
+        let downloaded_gb = round2(bytes_to_gb(cur_bytes));
+        let pending_bytes = total_bytes.saturating_sub(cur_bytes);
+        let pending_gb = round2(bytes_to_gb(pending_bytes));
+        let percent = if total_bytes > 0 {
+            (((cur_bytes as f64 / total_bytes as f64) * 100.0).min(99.9) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let eta_label = if total_bytes > 0 && speed_bytes_s > 10_000.0 {
+            let rem_secs = (pending_bytes as f64 / speed_bytes_s) as u64;
+            if rem_secs >= 60 {
+                format!("{}m {}s left", rem_secs / 60, rem_secs % 60)
+            } else {
+                format!("{rem_secs}s left")
+            }
+        } else {
+            "Calculating ETA...".into()
+        };
+
+        let msg = if total_gb > 0.0 {
+            format!(
+                "{:.2} GB downloaded • {:.2} GB pending • Total {:.2} GB ({:.1}%)",
+                downloaded_gb, pending_gb, total_gb, percent
+            )
+        } else {
+            format!("{:.2} GB downloaded...", downloaded_gb)
+        };
+
+        emit_progress(IsoProgressEvent {
+            distro_id: item.id.clone(),
+            filename: filename.clone(),
+            downloaded_gb,
+            pending_gb,
+            total_gb,
+            percent,
+            speed_mb_s,
+            eta_label,
+            status: "downloading".into(),
+            file_path: None,
+            message: msg,
+        });
 
         match child.try_wait() {
             Ok(Some(st)) => break st,
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(450)),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(350)),
             Err(e) => return Err(format!("Download error: {e}")),
         }
     };
 
     if !status.success() {
         let _ = fs::remove_file(&part_path);
-        emit_progress(
-            "error",
-            0.0,
-            &filename,
-            None,
-            &format!("Could not download automatically from mirror. Official page: {}", item.official_page),
-        );
+        emit_progress(IsoProgressEvent {
+            distro_id: item.id.clone(),
+            filename: filename.clone(),
+            downloaded_gb: 0.0,
+            pending_gb: total_gb,
+            total_gb,
+            percent: 0.0,
+            speed_mb_s: 0.0,
+            eta_label: "Error".into(),
+            status: "error".into(),
+            file_path: None,
+            message: format!("Download interrupted. Official page: {}", item.official_page),
+        });
         return Err(format!(
             "Automatic ISO download failed (exit {status}). You can open {} in your browser and select the downloaded .iso.",
             item.official_page
@@ -365,28 +462,46 @@ pub fn download_distro_iso(
 
     fs::rename(&part_path, &final_path)
         .map_err(|e| format!("Failed finalizing ISO file: {e}"))?;
-    let mb = fs::metadata(&final_path)
-        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
-        .unwrap_or(0.0);
+    let final_bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+    let final_gb = round2(bytes_to_gb(final_bytes));
     let final_str = final_path.display().to_string();
-    emit_progress(
-        "done",
-        (mb * 10.0).round() / 10.0,
-        &filename,
-        Some(final_str.clone()),
-        &format!("Downloaded {} ({:.1} MB) — Ready to flash with Rufus!", item.name, mb),
-    );
+
+    emit_progress(IsoProgressEvent {
+        distro_id: item.id.clone(),
+        filename: filename.clone(),
+        downloaded_gb: final_gb,
+        pending_gb: 0.0,
+        total_gb: final_gb,
+        percent: 100.0,
+        speed_mb_s: 0.0,
+        eta_label: "Complete".into(),
+        status: "done".into(),
+        file_path: Some(final_str.clone()),
+        message: format!(
+            "Download Complete: {} ({:.2} GB • 0.00 GB pending) — Ready to flash onto your pendrive!",
+            item.name, final_gb
+        ),
+    });
+
     Ok(final_str)
 }
 
-fn resolve_iso_url(raw: &str) -> Result<String, String> {
+fn bytes_to_gb(bytes: u64) -> f64 {
+    (bytes as f64) / (1024.0 * 1024.0 * 1024.0)
+}
+
+fn round2(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
+
+fn resolve_iso_url_and_size(raw: &str) -> Result<(String, u64), String> {
     if let Some(repo) = raw.strip_prefix("api:github:") {
         let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
         let curl_bin = if cfg!(target_os = "windows") { "curl.exe" } else { "curl" };
         let out = run_hidden_with_timeout(
             curl_bin,
             &["-fsSL", "-H", "User-Agent: OS-Bridge", &api_url],
-            4000,
+            4500,
         )?;
         if out.success {
             if let Ok(rel) = serde_json::from_str::<GithubRelease>(&out.stdout) {
@@ -395,14 +510,33 @@ fn resolve_iso_url(raw: &str) -> Result<String, String> {
                     .into_iter()
                     .find(|a| a.name.to_ascii_lowercase().ends_with(".iso"))
                 {
-                    return Ok(iso_asset.browser_download_url);
+                    return Ok((iso_asset.browser_download_url, iso_asset.size));
                 }
             }
         }
-        // Fallback to releases webpage if no direct .iso asset in latest release
-        return Ok(format!("https://github.com/{repo}/releases"));
+        return Ok((format!("https://github.com/{repo}/releases"), 0));
     }
-    Ok(raw.to_string())
+    Ok((raw.to_string(), 0))
+}
+
+fn probe_content_length_bytes(url: &str) -> u64 {
+    let curl_bin = if cfg!(target_os = "windows") { "curl.exe" } else { "curl" };
+    if let Ok(out) = run_hidden_with_timeout(curl_bin, &["-sIL", url], 4000) {
+        if out.success {
+            let mut last_len: u64 = 0;
+            for line in out.stdout.lines() {
+                if let Some(rest) = line.trim().to_ascii_lowercase().strip_prefix("content-length:") {
+                    if let Ok(n) = rest.trim().parse::<u64>() {
+                        if n > 0 {
+                            last_len = n;
+                        }
+                    }
+                }
+            }
+            return last_len;
+        }
+    }
+    0
 }
 
 #[cfg(test)]

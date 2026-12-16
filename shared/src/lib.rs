@@ -81,6 +81,10 @@ pub struct BridgeConfig {
     #[serde(default)]
     pub silent_boot: bool,
 
+    /// When true, boot menu never highlights or auto-boots a forced default OS — user freely picks every boot.
+    #[serde(default = "default_true")]
+    pub always_ask: bool,
+
     /// Preferred switch mode in companion-app (`"hibernate"` or `"reboot"`).
     #[serde(default = "default_switch_mode_value")]
     pub default_switch_mode: String,
@@ -236,6 +240,7 @@ impl Default for BridgeConfig {
             next_boot: None,
             timeout_seconds: default_timeout_value(),
             silent_boot: false,
+            always_ask: true,
             default_switch_mode: default_switch_mode_value(),
             boot_next_enabled: true,
             auto_heal_enabled: true,

@@ -4,6 +4,10 @@ use crate::efi::is_dry_run;
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+static USB_SCAN_LOCK: Mutex<()> = Mutex::new(());
+static LAST_KNOWN_USBS: Mutex<Option<Vec<UsbDriveReport>>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UsbDriveReport {
@@ -40,8 +44,24 @@ pub struct UsbInspectionReport {
 /// Inspects all physically attached USB pendrives (`BusType = USB`), grouping multi-partition sticks
 /// (such as Rufus `NTFS + RUFUS_BOOT`) cleanly and generating tailored step-by-step guidance.
 pub fn inspect_usb_drives() -> UsbInspectionReport {
+    let _guard = USB_SCAN_LOCK.lock().ok();
     let dry_run = is_dry_run();
-    let drives = scan_real_usb_disks();
+    let drives = match scan_real_usb_disks() {
+        Ok(fresh) => {
+            if let Ok(mut cache) = LAST_KNOWN_USBS.lock() {
+                *cache = Some(fresh.clone());
+            }
+            fresh
+        }
+        Err(_) => {
+            // Preserve last known attached USBs on transient Windows WMI hiccup so drive cards never flicker offline
+            LAST_KNOWN_USBS
+                .lock()
+                .ok()
+                .and_then(|c| c.clone())
+                .unwrap_or_default()
+        }
+    };
 
     let bootable_count = drives.iter().filter(|d| d.uefi_bootable).count();
     let summary = if drives.is_empty() {
@@ -475,9 +495,9 @@ fn classify_os_string(raw: &str) -> (&'static str, &'static str, &'static str) {
     }
 }
 
-fn scan_real_usb_disks() -> Vec<UsbDriveReport> {
+fn scan_real_usb_disks() -> Result<Vec<UsbDriveReport>, String> {
     if cfg!(test) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut out = Vec::new();
@@ -495,9 +515,11 @@ Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
   "$($d.FriendlyName)`t$([math]::Round($d.Size/1GB,1))`t$($d.PartitionStyle)`t$vols"
 }
 "#;
-        if let Ok(res) = run_hidden_powershell(script, 2500) {
-            if res.success {
-                for line in res.stdout.lines() {
+        let res = run_hidden_powershell(script, 8000)?;
+        if !res.success {
+            return Err("PowerShell USB scan failed".into());
+        }
+        for line in res.stdout.lines() {
                     let cols: Vec<&str> = line.trim().split('\t').collect();
                     if cols.len() < 4 {
                         continue;
@@ -554,49 +576,47 @@ Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
                             &parsed_parts,
                         ));
                     }
-                }
-            }
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        if let Ok(res) = crate::cmd_exec::run_hidden_with_timeout(
+        let res = crate::cmd_exec::run_hidden_with_timeout(
             "lsblk",
             &["-nrpo", "NAME,RM,TRAN,MOUNTPOINT,LABEL,FSTYPE,PTTYPE,MODEL"],
-            2500,
-        ) {
-            if res.success {
-                for line in res.stdout.lines() {
-                    let cols: Vec<&str> = line.split_whitespace().collect();
-                    if cols.len() >= 4 && (cols[1] == "1" || cols.get(2) == Some(&"usb")) {
-                        let mount = cols[3];
-                        if !mount.is_empty() && mount != "/" {
-                            let label = cols.get(4).copied().unwrap_or("USB Pendrive").to_string();
-                            let fs_name = cols.get(5).copied().unwrap_or("vfat").to_string();
-                            let style = cols.get(6).copied().unwrap_or("GPT").to_ascii_uppercase();
-                            let parts = vec![(
-                                PathBuf::from(mount),
-                                cols[0].to_string(),
-                                label.clone(),
-                                fs_name,
-                                0.0,
-                            )];
-                            out.push(inspect_usb_partition_group(
-                                &label,
-                                cols[0],
-                                0.0,
-                                &style,
-                                &parts,
-                            ));
-                        }
-                    }
+            5000,
+        )?;
+        if !res.success {
+            return Err("lsblk scan failed".into());
+        }
+        for line in res.stdout.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 4 && (cols[1] == "1" || cols.get(2) == Some(&"usb")) {
+                let mount = cols[3];
+                if !mount.is_empty() && mount != "/" {
+                    let label = cols.get(4).copied().unwrap_or("USB Pendrive").to_string();
+                    let fs_name = cols.get(5).copied().unwrap_or("vfat").to_string();
+                    let style = cols.get(6).copied().unwrap_or("GPT").to_ascii_uppercase();
+                    let parts = vec![(
+                        PathBuf::from(mount),
+                        cols[0].to_string(),
+                        label.clone(),
+                        fs_name,
+                        0.0,
+                    )];
+                    out.push(inspect_usb_partition_group(
+                        &label,
+                        cols[0],
+                        0.0,
+                        &style,
+                        &parts,
+                    ));
                 }
             }
         }
     }
 
-    out
+    Ok(out)
 }
 
 #[cfg(target_os = "windows")]

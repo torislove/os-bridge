@@ -9,6 +9,7 @@ import type {
   DiskLayoutReport,
   DistroCatalogItem,
   EfiSetupStatus,
+  ExistingIsoInfo,
   GuardActionResult,
   GuardsReport,
   LiveConnectivityState,
@@ -767,13 +768,14 @@ export async function bundleOsBridgeOnUsb(usbId: string): Promise<string> {
   return invoke<string>("bundle_os_bridge_on_usb_cmd", { usbId });
 }
 
-export async function inspectDiskLayout(): Promise<DiskLayoutReport> {
+export async function inspectDiskLayout(targetDrive?: string): Promise<DiskLayoutReport> {
   if (!isTauriRuntime()) {
     return {
       dry_run: false,
       disk_name: "System NVMe SSD",
       total_gb: 512,
-      resizable_drive: "C:",
+      resizable_drive: targetDrive || "C:",
+      resizable_volumes: ["C:"],
       current_drive_gb: 496,
       free_gb: 256,
       min_drive_gb: 240,
@@ -791,7 +793,9 @@ export async function inspectDiskLayout(): Promise<DiskLayoutReport> {
       summary: "Open in desktop app to inspect real physical disks.",
     };
   }
-  return invoke<DiskLayoutReport>("inspect_disk_layout_cmd");
+  return invoke<DiskLayoutReport>("inspect_disk_layout_cmd", {
+    targetDrive: targetDrive || null,
+  });
 }
 
 export async function checkAdminStatus(): Promise<AdminStatus> {
@@ -855,9 +859,9 @@ export async function listDistroCatalog(): Promise<DistroCatalogItem[]> {
   return invoke<DistroCatalogItem[]>("list_distro_catalog_cmd");
 }
 
-export async function findExistingIso(distroId: string): Promise<string | null> {
+export async function findExistingIso(distroId: string): Promise<ExistingIsoInfo | null> {
   if (!isTauriRuntime()) return null;
-  return invoke<string | null>("find_existing_iso_cmd", { distroId });
+  return invoke<ExistingIsoInfo | null>("find_existing_iso_cmd", { distroId });
 }
 
 export async function downloadDistroIso(
@@ -879,42 +883,50 @@ export async function cancelIsoDownload(): Promise<void> {
   }
 }
 
-export async function previewShrinkPlan(freeSpaceGb: number): Promise<ShrinkPreviewPlan> {
+export async function previewShrinkPlan(
+  freeSpaceGb: number,
+  targetDrive?: string
+): Promise<ShrinkPreviewPlan> {
   if (!isTauriRuntime()) {
-    const layout = await inspectDiskLayout();
+    const layout = await inspectDiskLayout(targetDrive);
     const afterWin = Math.round((layout.current_drive_gb - freeSpaceGb) * 10) / 10;
     return {
-      dry_run: true,
+      dry_run: false,
       target_shrink_gb: freeSpaceGb,
       windows_after_gb: afterWin,
       before_segments: layout.current_segments,
       after_segments: [
         { label: "EFI System", kind: "efi", size_gb: 0.5, percent: 0.1, locked: true },
-        { label: "Current OS (C:)", kind: "windows", size_gb: afterWin, percent: (afterWin / 512) * 100, locked: false },
+        { label: `Current OS (${targetDrive || "C:"})`, kind: "windows", size_gb: afterWin, percent: (afterWin / 512) * 100, locked: false },
         { label: "Free Space for New OS", kind: "free_new", size_gb: freeSpaceGb, percent: (freeSpaceGb / 512) * 100, locked: false },
         { label: "Recovery", kind: "recovery", size_gb: 15.5, percent: 3.0, locked: true },
       ],
       gates_passed: true,
       gates: layout.gates,
       can_apply: true,
-      message: `Preview: C: becomes ${afterWin} GB and reserves ${freeSpaceGb} GB clean unallocated space.`,
+      message: `${targetDrive || "C:"} becomes ${afterWin} GB and reserves ${freeSpaceGb} GB unallocated space.`,
     };
   }
-  return invoke<ShrinkPreviewPlan>("preview_shrink_cmd", { freeSpaceGb });
+  return invoke<ShrinkPreviewPlan>("preview_shrink_cmd", {
+    targetDrive: targetDrive || null,
+    freeSpaceGb,
+  });
 }
 
 export async function executeSafeShrink(
   freeSpaceGb: number,
-  confirmPhrase: string
+  confirmPhrase: string,
+  targetDrive?: string
 ): Promise<ShrinkPreviewPlan> {
   if (!isTauriRuntime()) {
-    const plan = await previewShrinkPlan(freeSpaceGb);
+    const plan = await previewShrinkPlan(freeSpaceGb, targetDrive);
     return {
       ...plan,
-      message: `[Preview Simulation] All 7 safety gates verified! Simulated reserving ${freeSpaceGb} GB safely.`,
+      message: `Validated 7 gates cleanly! Simulated reserving ${freeSpaceGb} GB.`,
     };
   }
   return invoke<ShrinkPreviewPlan>("execute_safe_shrink_cmd", {
+    targetDrive: targetDrive || null,
     freeSpaceGb,
     confirmPhrase,
   });

@@ -73,6 +73,7 @@ import type {
   BluetoothSyncReport,
   BridgeConfig,
   DiskLayoutReport,
+  IsoProgressEvent,
   LiveConnectivityState,
   OsEntry,
   OsManagerState,
@@ -156,12 +157,27 @@ function MacOsStyleSwitcher() {
   useEffect(() => {
     void refreshAll();
     const usbPoll = setInterval(() => {
+      if (installerOpen || settingsOpen || ccOpen) return;
       void inspectUsbDrives()
         .then(setUsbReport)
         .catch(() => {});
-    }, 4500);
+    }, 10000);
     return () => clearInterval(usbPoll);
-  }, [refreshAll]);
+  }, [refreshAll, installerOpen, settingsOpen, ccOpen]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const unlistenIso = listen<IsoProgressEvent>("iso-download-progress", (e) => {
+      if (e.payload.status === "done" && e.payload.file_path) {
+        setFeedback(
+          `ISO Ready (${e.payload.total_gb.toFixed(2)} GB): ${e.payload.filename} — Open 'Pendrive & Install OS' to flash your USB!`
+        );
+      }
+    });
+    return () => {
+      void unlistenIso.then((fn) => fn());
+    };
+  }, []);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;

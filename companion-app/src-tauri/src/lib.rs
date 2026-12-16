@@ -36,7 +36,7 @@ use guards::{
 use intelligence::{build_switcher_overview, dismiss_notice, SwitcherOverview};
 use iso_downloader::{
     cancel_iso_download, download_distro_iso, find_existing_downloaded_iso, list_distro_catalog,
-    DistroCatalogItem,
+    DistroCatalogItem, ExistingIsoInfo,
 };
 use os_bridge_shared::{BridgeConfig, OsEntry};
 use os_manager::{
@@ -421,21 +421,28 @@ async fn bundle_os_bridge_on_usb_cmd(usb_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn inspect_disk_layout_cmd() -> Result<DiskLayoutReport, String> {
-    run_bg_res(inspect_disk_layout).await
+async fn inspect_disk_layout_cmd(target_drive: Option<String>) -> Result<DiskLayoutReport, String> {
+    run_bg_res(move || inspect_disk_layout(target_drive.as_deref())).await
 }
 
 #[tauri::command]
-async fn preview_shrink_cmd(free_space_gb: f64) -> Result<ShrinkPreviewPlan, String> {
-    run_bg_res(move || preview_shrink_plan(free_space_gb)).await
+async fn preview_shrink_cmd(
+    target_drive: Option<String>,
+    free_space_gb: f64,
+) -> Result<ShrinkPreviewPlan, String> {
+    run_bg_res(move || preview_shrink_plan(target_drive.as_deref(), free_space_gb)).await
 }
 
 #[tauri::command]
 async fn execute_safe_shrink_cmd(
+    target_drive: Option<String>,
     free_space_gb: f64,
     confirm_phrase: String,
 ) -> Result<ShrinkPreviewPlan, String> {
-    run_bg_res(move || execute_safe_shrink(free_space_gb, &confirm_phrase)).await
+    run_bg_res(move || {
+        execute_safe_shrink(target_drive.as_deref(), free_space_gb, &confirm_phrase)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -459,7 +466,7 @@ async fn list_distro_catalog_cmd() -> Result<Vec<DistroCatalogItem>, String> {
 }
 
 #[tauri::command]
-async fn find_existing_iso_cmd(distro_id: String) -> Result<Option<String>, String> {
+async fn find_existing_iso_cmd(distro_id: String) -> Result<Option<ExistingIsoInfo>, String> {
     run_bg(move || find_existing_downloaded_iso(&distro_id)).await
 }
 

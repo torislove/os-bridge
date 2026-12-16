@@ -29,6 +29,7 @@ export interface BridgeConfig {
   next_boot: string | null;
   timeout_seconds: number;
   silent_boot: boolean;
+  always_ask?: boolean;
   default_switch_mode: SwitchMode;
   boot_next_enabled: boolean;
   auto_heal_enabled: boolean;
@@ -359,10 +360,21 @@ export interface DistroCatalogItem {
   size_hint: string;
 }
 
+export interface ExistingIsoInfo {
+  path: string;
+  filename: string;
+  size_gb: number;
+}
+
 export interface IsoProgressEvent {
   distro_id: string;
   filename: string;
-  downloaded_mb: number;
+  downloaded_gb: number;
+  pending_gb: number;
+  total_gb: number;
+  percent: number;
+  speed_mb_s: number;
+  eta_label: string;
   status: "resolving" | "downloading" | "done" | "error" | "cancelled" | string;
   file_path: string | null;
   message: string;
@@ -373,6 +385,7 @@ export interface DiskLayoutReport {
   disk_name: string;
   total_gb: number;
   resizable_drive: string;
+  resizable_volumes: string[];
   current_drive_gb: number;
   free_gb: number;
   min_drive_gb: number;

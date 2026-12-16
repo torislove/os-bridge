@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -41,6 +42,7 @@ import {
 import type {
   DiskLayoutReport,
   DistroCatalogItem,
+  ExistingIsoInfo,
   IsoProgressEvent,
   PartitionSegment,
   RufusStatus,
@@ -65,11 +67,13 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
   const [step, setStep] = useState<1 | 2 | 3 | 4>(initialStep);
   const [catalog, setCatalog] = useState<DistroCatalogItem[]>([]);
   const [selectedOsId, setSelectedOsId] = useState(initialDistroId);
+  const [existingIso, setExistingIso] = useState<ExistingIsoInfo | null>(null);
   const [isoPath, setIsoPath] = useState("");
   const [customIsoUrl, setCustomIsoUrl] = useState("");
   const [dlProgress, setDlProgress] = useState<IsoProgressEvent | null>(null);
   const [usbReport, setUsbReport] = useState<UsbInspectionReport | null>(null);
   const [rufus, setRufus] = useState<RufusStatus | null>(null);
+  const [targetDrive, setTargetDrive] = useState<string>("C:");
   const [diskLayout, setDiskLayout] = useState<DiskLayoutReport | null>(null);
   const [shrinkGb, setShrinkGb] = useState(60);
   const [shrinkPlan, setShrinkPlan] = useState<ShrinkPreviewPlan | null>(null);
@@ -80,19 +84,24 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (driveOverride?: string) => {
     try {
       const [cat, usb, rf, disk] = await Promise.all([
         listDistroCatalog(),
         inspectUsbDrives(),
         detectRufus(),
-        inspectDiskLayout(),
+        inspectDiskLayout(driveOverride),
       ]);
       setCatalog(cat);
       setUsbReport(usb);
       setRufus(rf);
       setDiskLayout(disk);
-      setShrinkGb(Math.max(30, Math.round(disk.recommended_linux_gb)));
+      setTargetDrive(disk.resizable_drive);
+      setShrinkGb((prev) =>
+        prev >= 30 && prev <= disk.max_shrinkable_gb
+          ? prev
+          : Math.max(30, Math.round(disk.recommended_linux_gb))
+      );
     } catch (err) {
       setStatusMsg(String(err));
     }
@@ -107,9 +116,13 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
+    setExistingIso(null);
     void findExistingIso(selectedOsId)
       .then((found) => {
-        if (found) setIsoPath(found);
+        if (found) {
+          setExistingIso(found);
+          setIsoPath(found.path);
+        }
       })
       .catch(() => {});
   }, [open, selectedOsId]);
@@ -120,6 +133,11 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
       setDlProgress(e.payload);
       if (e.payload.file_path) {
         setIsoPath(e.payload.file_path);
+        setExistingIso({
+          path: e.payload.file_path,
+          filename: e.payload.filename,
+          size_gb: e.payload.total_gb || e.payload.downloaded_gb,
+        });
       }
     });
     return () => {
@@ -129,10 +147,14 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
 
   useEffect(() => {
     if (!open || !diskLayout) return;
-    void previewShrinkPlan(shrinkGb)
+    const safeGb = Math.max(
+      30,
+      Math.min(shrinkGb || 30, Math.max(30, Math.floor(diskLayout.max_shrinkable_gb)))
+    );
+    void previewShrinkPlan(safeGb, targetDrive)
       .then(setShrinkPlan)
       .catch(() => {});
-  }, [open, diskLayout, shrinkGb]);
+  }, [open, diskLayout, shrinkGb, targetDrive]);
 
   if (!open) return null;
 
@@ -146,7 +168,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
       official_page: "https://ryoku.dev",
       direct_iso_url: "api:github:Ryoku-dev/Ryoku-on-NixOS",
       recommended_filename: "ryoku-linux-x86_64.iso",
-      size_hint: "~2.8 GB ISO",
+      size_hint: "~1.9 GB ISO",
     };
 
   const handleDownloadIso = async () => {
@@ -155,10 +177,15 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
     setDlProgress({
       distro_id: selectedOs.id,
       filename: selectedOs.recommended_filename,
-      downloaded_mb: 0,
+      downloaded_gb: 0,
+      pending_gb: 0,
+      total_gb: 0,
+      percent: 0,
+      speed_mb_s: 0,
+      eta_label: "Connecting...",
       status: "resolving",
       file_path: null,
-      message: `Starting download for ${selectedOs.name}...`,
+      message: `Checking exact size & mirror for ${selectedOs.name}...`,
     });
     try {
       const res = await downloadDistroIso(selectedOs.id, customIsoUrl || undefined);
@@ -166,11 +193,15 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
         const url = res.replace("OPEN_URL:", "");
         await openExternalUrl(url);
         setStatusMsg(
-          `Opened official release page for ${selectedOs.name}. Once the .iso finishes downloading in your browser, paste or drop its path below.`
+          `Opened official release page for ${selectedOs.name}. Once downloaded in browser, paste or pick its .iso path below.`
         );
       } else {
         setIsoPath(res);
-        setStatusMsg(`Ready! Downloaded ${selectedOs.name} ISO to ${res}`);
+        const info = await findExistingIso(selectedOs.id);
+        if (info) setExistingIso(info);
+        setStatusMsg(
+          `Download complete! ${selectedOs.name} is saved and ready to flash onto your pendrive.`
+        );
       }
     } catch (e) {
       setStatusMsg(String(e));
@@ -207,6 +238,8 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
     </div>
   );
 
+  const maxShrinkInt = Math.max(30, Math.floor(diskLayout?.max_shrinkable_gb ?? 60));
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
@@ -223,10 +256,10 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
             </div>
             <div>
               <h2 id="installer-title" className="text-base font-bold text-white">
-                Download OS, Make Bootable Pendrive &amp; Free Space
+                Download OS, Flash USB + OS-Bridge &amp; Partition Storage
               </h2>
               <p className="text-[11px] text-slate-400">
-                Ryoku Linux, Ubuntu, CachyOS, Fedora, Rocky &amp; Every Linux • BitLocker Guard Included
+                Ryoku Linux, Ubuntu, CachyOS, Fedora, Rocky &amp; All Linux • Exact GB Tracking
               </p>
             </div>
           </div>
@@ -245,8 +278,8 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
           {[
             { num: 1, title: "1. Pick & Download OS" },
             { num: 2, title: "2. Format & Flash USB" },
-            { num: 3, title: "3. BitLocker & Free Space" },
-            { num: 4, title: "4. Boot & Attach" },
+            { num: 3, title: "3. BitLocker & Any-GB Partition" },
+            { num: 4, title: "4. Boot & Choose OS" },
           ].map((s) => (
             <button
               key={s.num}
@@ -275,6 +308,82 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
 
           {step === 1 && (
             <div className="space-y-4">
+              {/* Downloaded Ready Card (prominent at top whenever ISO already downloaded!) */}
+              {existingIso && (
+                <div className="animate-soft-reveal flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-400/45 bg-emerald-500/15 p-4">
+                  <div className="flex items-center gap-3">
+                    <OsIcon3D icon={selectedOs.icon} osId={selectedOs.id} size={48} active />
+                    <div>
+                      <div className="flex items-center gap-2 text-xs font-bold text-white">
+                        <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                        <span>
+                          Downloaded &amp; Ready: {existingIso.filename} ({existingIso.size_gb.toFixed(2)} GB)
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-emerald-200/90">
+                        Saved in {existingIso.path} • 0.00 GB pending
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setStep(2)}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-emerald-400 px-4 py-2 text-xs font-bold text-slate-950 shadow-lg shadow-emerald-500/25 hover:bg-emerald-300"
+                  >
+                    Next: Flash USB + OS-Bridge
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {/* Strict Determinate GB / Pending Progress Box */}
+              {dlProgress && (dlProgress.status === "downloading" || dlProgress.status === "resolving") && (
+                <div className="space-y-2 rounded-2xl border border-sky-400/40 bg-slate-950/80 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-white">
+                      {dlProgress.status === "resolving"
+                        ? dlProgress.message
+                        : `Downloading ${dlProgress.filename}`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void cancelIsoDownload()}
+                      className="rounded-full bg-rose-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/30"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+
+                  <div className="h-3 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all duration-300"
+                      style={{
+                        width: `${Math.max(4, Math.min(100, dlProgress.percent || 5))}%`,
+                      }}
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+                    <span>
+                      <strong className="text-emerald-300">
+                        {dlProgress.downloaded_gb.toFixed(2)} GB
+                      </strong>{" "}
+                      downloaded •{" "}
+                      <strong className="text-amber-300">
+                        {dlProgress.pending_gb.toFixed(2)} GB
+                      </strong>{" "}
+                      pending{" "}
+                      {dlProgress.total_gb > 0 &&
+                        `• Total ${dlProgress.total_gb.toFixed(2)} GB (${dlProgress.percent.toFixed(1)}%)`}
+                    </span>
+                    <span className="text-sky-300">
+                      {dlProgress.speed_mb_s > 0 && `${dlProgress.speed_mb_s.toFixed(1)} MB/s • `}
+                      {dlProgress.eta_label}
+                    </span>
+                  </div>
+                </div>
+              )}
+
               <div className="grid gap-2.5 sm:grid-cols-3">
                 {catalog.map((item) => {
                   const selected = selectedOsId === item.id;
@@ -300,15 +409,15 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                 })}
               </div>
 
-              {/* In-App ISO Downloader */}
+              {/* Download Bar */}
               <div className="rounded-2xl border border-sky-400/30 bg-sky-500/10 p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="text-xs font-bold text-white">
-                      Download {selectedOs.name} Directly Inside OS-Bridge
+                      Download {selectedOs.name} ({selectedOs.size_hint})
                     </div>
                     <p className="text-[11px] text-slate-300">
-                      Saves cleanly to Downloads\OSBridge-ISOs so Rufus can flash it right onto your USB.
+                      Shows exact GB downloaded &amp; GB pending in real time before flashing USB.
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
@@ -319,7 +428,11 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                       className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
                     >
                       <Download className="h-3.5 w-3.5" />
-                      {busy ? "Downloading..." : `Download ${selectedOs.name}`}
+                      {busy
+                        ? "Downloading..."
+                        : existingIso
+                        ? "Verify / Re-check ISO"
+                        : `Download ${selectedOs.name}`}
                     </button>
                     {selectedOs.official_page && (
                       <button
@@ -334,37 +447,19 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                   </div>
                 </div>
 
-                {dlProgress && dlProgress.status === "downloading" && (
-                  <div className="space-y-1.5 rounded-xl bg-black/40 p-3">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="text-sky-200">{dlProgress.message}</span>
-                      <button
-                        type="button"
-                        onClick={() => void cancelIsoDownload()}
-                        className="text-rose-300 underline"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
-                      <div className="h-full w-1/2 animate-pulse rounded-full bg-emerald-400" />
-                    </div>
-                  </div>
-                )}
-
                 <div className="grid gap-2 sm:grid-cols-2">
                   <input
                     type="text"
                     value={isoPath}
                     onChange={(e) => setIsoPath(e.target.value)}
-                    placeholder="Local .iso path (auto-filled when downloaded)"
+                    placeholder="Downloaded .iso path"
                     className="rounded-xl border border-white/15 bg-slate-950/80 px-3 py-2 text-xs text-white placeholder:text-slate-500"
                   />
                   <input
                     type="text"
                     value={customIsoUrl}
                     onChange={(e) => setCustomIsoUrl(e.target.value)}
-                    placeholder="Or paste custom https://.../*.iso link"
+                    placeholder="Or custom https://.../*.iso link"
                     className="rounded-xl border border-white/15 bg-slate-950/80 px-3 py-2 text-xs text-white placeholder:text-slate-500"
                   />
                 </div>
@@ -374,6 +469,17 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
 
           {step === 2 && (
             <div className="space-y-4">
+              {isoPath && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-emerald-400/35 bg-emerald-500/10 px-4 py-2.5 text-xs">
+                  <span className="truncate text-emerald-100">
+                    <strong>ISO Selected:</strong> {isoPath}
+                  </span>
+                  <span className="rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                    Ready for Rufus ✓
+                  </span>
+                </div>
+              )}
+
               <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-4 space-y-3">
                 <div className="flex items-center justify-between">
                   <div>
@@ -386,7 +492,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => void loadAll()}
+                    onClick={() => void loadAll(targetDrive)}
                     className="inline-flex items-center gap-1 rounded-full bg-white/[0.08] px-3 py-1 text-[11px] text-white hover:bg-white/15"
                   >
                     <RefreshCw className="h-3 w-3" />
@@ -421,7 +527,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                                 )}
                               </div>
                               <div className="mt-0.5 text-[11px] text-sky-300">
-                                {d.detected_payload ?? "Blank / standard USB storage"}
+                                {d.detected_payload ?? "Clean / standard USB storage"}
                                 {d.os_bridge_bundled && " • OS-Bridge Inside USB ✓"}
                               </div>
                               <div className="mt-0.5 text-[10px] text-slate-400">
@@ -451,7 +557,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                                 try {
                                   const msg = await bundleOsBridgeOnUsb(d.id);
                                   setStatusMsg(msg);
-                                  await loadAll();
+                                  await loadAll(targetDrive);
                                 } catch (e) {
                                   setStatusMsg(String(e));
                                 } finally {
@@ -505,7 +611,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                                   const msg = await formatUsbForLinux(d.id, formatConfirmText);
                                   setStatusMsg(msg);
                                   setFormatTargetId(null);
-                                  await loadAll();
+                                  await loadAll(targetDrive);
                                 } catch (e) {
                                   setStatusMsg(String(e));
                                 } finally {
@@ -528,13 +634,13 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                 )}
               </div>
 
-              {/* Rufus Integration Card */}
+              {/* Flash with Rufus Card */}
               <div className="rounded-2xl border border-sky-500/25 bg-sky-500/10 p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
                       <Sparkles className="h-3.5 w-3.5 text-sky-400" />
-                      Flash {selectedOs.name} with Rufus
+                      Flash {selectedOs.name} Onto Pendrive with Rufus
                     </div>
                     <p className="mt-0.5 text-[11px] text-slate-300">
                       {rufus?.message ?? "Checking Rufus..."}
@@ -550,7 +656,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                           try {
                             const msg = await installRufusViaWinget();
                             setStatusMsg(msg);
-                            await loadAll();
+                            await loadAll(targetDrive);
                           } catch (e) {
                             setStatusMsg(String(e));
                           } finally {
@@ -590,7 +696,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
 
           {step === 3 && diskLayout && (
             <div className="space-y-4">
-              {/* BitLocker Guided Card */}
+              {/* BitLocker Card */}
               <div
                 className={`rounded-2xl border p-4 space-y-2 ${
                   diskLayout.bitlocker.protection_on
@@ -630,7 +736,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                           try {
                             const msg = await suspendBitLocker();
                             setStatusMsg(msg);
-                            await loadAll();
+                            await loadAll(targetDrive);
                           } catch (e) {
                             setStatusMsg(String(e));
                           }
@@ -650,7 +756,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                 )}
               </div>
 
-              {/* Free Space Allocator */}
+              {/* Multi-Disk + Any-GB Allocator */}
               <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -660,14 +766,33 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                     </div>
                     <p className="text-[11px] text-slate-400">{diskLayout.summary}</p>
                   </div>
-                  <span className="rounded-full bg-emerald-500/20 px-3 py-1 text-xs font-semibold text-emerald-300">
-                    Free {shrinkGb} GB for {selectedOs.name}
-                  </span>
+
+                  {/* Select Which SSD/HDD Partition to Shrink */}
+                  {diskLayout.resizable_volumes.length > 0 && (
+                    <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
+                      <span>Drive:</span>
+                      <select
+                        value={targetDrive}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setTargetDrive(v);
+                          void loadAll(v);
+                        }}
+                        className="rounded-xl border border-white/15 bg-slate-950 px-2.5 py-1 text-xs font-semibold text-white"
+                      >
+                        {diskLayout.resizable_volumes.map((dl) => (
+                          <option key={dl} value={dl}>
+                            {dl}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
                 </div>
 
                 <div>
                   <div className="mb-1 text-[10px] uppercase tracking-wider text-slate-400">
-                    Current SSD Layout
+                    Current SSD/HDD Layout ({diskLayout.resizable_drive})
                   </div>
                   {renderStorageBar(diskLayout.current_segments)}
                 </div>
@@ -675,26 +800,67 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                 {shrinkPlan && (
                   <div>
                     <div className="mb-1 text-[10px] uppercase tracking-wider text-emerald-300">
-                      After Freeing Space Safely
+                      After Carving {shrinkGb} GB Unallocated Space
                     </div>
                     {renderStorageBar(shrinkPlan.after_segments)}
                   </div>
                 )}
 
-                <div className="space-y-1">
-                  <div className="flex justify-between text-[11px] text-slate-300">
-                    <span>Space to allocate for {selectedOs.name}</span>
-                    <span>Max safe: {diskLayout.max_shrinkable_gb.toFixed(1)} GB</span>
+                {/* Any Exact Number of GB + Slider + Quick Chips */}
+                <div className="space-y-2 rounded-2xl border border-white/10 bg-black/30 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-white">
+                      Allocate Space for {selectedOs.name} (Any GB)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={30}
+                        max={maxShrinkInt}
+                        step={1}
+                        value={shrinkGb}
+                        onChange={(e) => {
+                          const val = Number.parseInt(e.target.value || "30", 10);
+                          if (!Number.isNaN(val)) {
+                            setShrinkGb(Math.max(30, Math.min(maxShrinkInt, val)));
+                          }
+                        }}
+                        className="w-24 rounded-xl border border-emerald-400/50 bg-slate-950 px-2.5 py-1 text-right text-xs font-bold text-emerald-300"
+                      />
+                      <span className="text-xs text-slate-300">
+                        GB (max {maxShrinkInt} GB)
+                      </span>
+                    </div>
                   </div>
+
                   <input
                     type="range"
                     min={30}
-                    max={Math.max(35, Math.floor(diskLayout.max_shrinkable_gb))}
-                    step={5}
-                    value={shrinkGb}
+                    max={maxShrinkInt}
+                    step={1}
+                    value={Math.min(shrinkGb, maxShrinkInt)}
                     onChange={(e) => setShrinkGb(Number(e.target.value))}
                     className="w-full accent-emerald-400"
                   />
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {[50, 100, 150, 250, 500]
+                      .filter((g) => g <= maxShrinkInt)
+                      .map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setShrinkGb(preset)}
+                          className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold transition ${
+                            shrinkGb === preset
+                              ? "bg-emerald-500 text-slate-950"
+                              : "bg-white/[0.07] text-slate-300 hover:bg-white/15"
+                          }`}
+                        >
+                          {preset} GB
+                        </button>
+                      ))}
+                  </div>
                 </div>
 
                 <div className="grid gap-1.5 sm:grid-cols-2">
@@ -734,9 +900,10 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                     onClick={async () => {
                       setBusy(true);
                       try {
-                        const res = await executeSafeShrink(shrinkGb, confirmShrinkText);
+                        const res = await executeSafeShrink(shrinkGb, confirmShrinkText, targetDrive);
                         setShrinkPlan(res);
                         setStatusMsg(res.message);
+                        await loadAll(targetDrive);
                       } catch (e) {
                         setStatusMsg(String(e));
                       } finally {
@@ -745,7 +912,7 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
                     }}
                     className="rounded-full bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
                   >
-                    Free Up Space Safely
+                    Auto-Partition ({shrinkGb} GB) Safely
                   </button>
                 </div>
               </div>
@@ -757,20 +924,20 @@ export const OsInstallerModal: React.FC<OsInstallerModalProps> = ({
               {[
                 {
                   icon: Usb,
-                  title: "1. Flash USB & Put OS-Bridge Inside",
+                  title: "1. Flash USB + Put OS-Bridge Inside",
                   detail:
-                    "In Step 2, flash your downloaded ISO (Ryoku, Ubuntu, CachyOS, Fedora) onto your USB with Rufus, then click 'Put OS-Bridge on USB' so attach-linux.sh & uefi-bridge.efi sit inside your pendrive.",
+                    "In Step 2, flash your downloaded ISO (Ryoku, Ubuntu, CachyOS, Fedora) onto your pendrive with Rufus, then click 'Put OS-Bridge on USB' so uefi-bridge.efi & attach-linux.sh sit on your USB.",
                 },
                 {
                   icon: Layers,
-                  title: `2. Install ${selectedOs.name} Into Your Free Space`,
-                  detail: `Boot your pendrive ('Boot Pendrive Next'), then pick the ${shrinkGb} GB Unallocated Free Space on your SSD. Windows 11 stays completely untouched.`,
+                  title: `2. Install ${selectedOs.name} Into Your ${shrinkGb} GB Free Space`,
+                  detail: `Boot your pendrive ('Boot Pendrive Next'), then select the ${shrinkGb} GB Unallocated Free Space on your SSD/HDD. Existing Windows files stay completely untouched.`,
                 },
                 {
                   icon: ShieldCheck,
-                  title: "3. Connect All 3 OSes Automatically",
+                  title: "3. OS-Bridge Menu at Every Boot (No Default Forcing You)",
                   detail:
-                    "After Linux finishes installing, open OSBridge on your USB and run 'sudo bash attach-linux.sh' (or use OS-Bridge). Every startup will calmly show Windows 11 + Ryoku / Ubuntu / CachyOS with no timer rushing you!",
+                    "Run 'sudo bash attach-linux.sh' from the USB right after installing Linux. OS-Bridge sits at startup calmly showing Windows 11 + Ryoku + Ubuntu/CachyOS with Always Ask active!",
                 },
               ].map((s) => {
                 const Icon = s.icon;

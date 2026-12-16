@@ -2,13 +2,17 @@ use crate::cmd_exec::run_hidden_with_timeout;
 use os_bridge_shared::{BridgeConfig, OsEntry, WINDOWS_EFI_PATH};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+static ESP_OP_LOCK: Mutex<()> = Mutex::new(());
 
 /// RAII handle to an EFI System Partition directory.
-/// On live Windows, temporarily mounts the ESP with `mountvol <letter> /S` and unmounts on Drop
-/// so the EFI partition never remains exposed in File Explorer.
+/// Serializes Windows `mountvol` access with `ESP_OP_LOCK` so concurrent background calls
+/// never churn drive letters or trigger PnP flicker.
 pub struct EspSession {
     pub root: PathBuf,
     temp_drive: Option<String>,
+    _lock: Option<MutexGuard<'static, ()>>,
 }
 
 impl EspSession {
@@ -17,10 +21,12 @@ impl EspSession {
     }
 
     fn open(dry_run: bool, fallback_root: PathBuf) -> Self {
+        let lock = ESP_OP_LOCK.lock().ok();
         if dry_run {
             return Self {
                 root: fallback_root,
                 temp_drive: None,
+                _lock: lock,
             };
         }
 
@@ -33,6 +39,7 @@ impl EspSession {
                     return Self {
                         root: PathBuf::from(format!("{letter}\\")),
                         temp_drive: None,
+                        _lock: lock,
                     };
                 }
             }
@@ -49,6 +56,7 @@ impl EspSession {
                         return Self {
                             root,
                             temp_drive: Some(drive),
+                            _lock: lock,
                         };
                     }
                 }
@@ -58,6 +66,7 @@ impl EspSession {
         Self {
             root: fallback_root,
             temp_drive: None,
+            _lock: lock,
         }
     }
 }
